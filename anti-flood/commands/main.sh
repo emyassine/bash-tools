@@ -41,6 +41,7 @@ if [ "$1" == "--release" ]; then
     exit 0
 fi
 
+SCRIPT_PATH=$(realpath -- "${BASH_SOURCE[0]}")
 SERVICE_FILE="/etc/systemd/system/anti_flood.service"
 
 sudo sh -c "cat << 'EOF' > $SERVICE_FILE
@@ -50,10 +51,10 @@ After=multi-user.target
 
 [Service]
 Type=simple
-ExecStart=/home/yassine/bash-tools/anti_flood.sh --daemon
+ExecStart=/usr/bin/env bash $SCRIPT_PATH --daemon
 Restart=always
-Env=DISPLAY=:0
-Env=XAUTHORITY=/home/yassine/.Xauthority
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/yassine/.Xauthority
 
 [Install]
 WantedBy=multi-user.target

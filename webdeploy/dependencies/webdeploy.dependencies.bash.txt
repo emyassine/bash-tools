@@ -1,0 +1,2 @@
+# Debian/Ubuntu
+sudo apt-get install -y rsync openssh-client jq

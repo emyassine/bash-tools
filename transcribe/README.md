@@ -10,7 +10,7 @@ yt-dlp download → ffmpeg 16 kHz mono WAV → faster-whisper → one tidy docum
 ## Install
 
 ```sh
-sh /path/to/yas-transcribe/install.sh
+sh /path/to/bash-tools/transcribe/install.sh
 # or, from a pipe:
 YAS_TRANSCRIBE_RAW_BASE=https://raw.githubusercontent.com/<user>/<repo>/main \
   curl -fsSL "$YAS_TRANSCRIBE_RAW_BASE/install.sh" | sh
