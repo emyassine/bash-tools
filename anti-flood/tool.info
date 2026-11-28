@@ -1,2 +1,0 @@
-name=Anti Flood
-description=Lock repeated right-arrow presses through evtest and xmodmap.

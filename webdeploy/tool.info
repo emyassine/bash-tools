@@ -1,2 +1,0 @@
-name=Web Deploy
-description=Deploy local or remote site files over SSH using rsync or relay mode.

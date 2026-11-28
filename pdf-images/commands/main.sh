@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#@description: Extract and deduplicate PNG images from PDFs in the current directory.
 set -euo pipefail
 shopt -s nullglob
 

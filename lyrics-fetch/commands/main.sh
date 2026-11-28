@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#@description: Fetch lyrics for media files in a directory.
 # fetch-lyrics.sh - find and save lyrics for local audio/video files.
 #
 # Sources (in order):

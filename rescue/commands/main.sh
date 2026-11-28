@@ -1,4 +1,5 @@
 #!/bin/bash
+#@description: Monitor memory use, log details, notify, and terminate over-threshold processes.
 
 # Default threshold in MB
 DEFAULT_LIMIT_MB=976

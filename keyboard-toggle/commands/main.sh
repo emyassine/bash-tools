@@ -1,4 +1,5 @@
 #!/bin/bash
+#@description: Install the udev rule and keyboard toggle helper.
 set -e
 
 if [ "$EUID" -ne 0 ]; then

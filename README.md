@@ -1,8 +1,8 @@
 # bash-tools
 
 Un registre unique pour les outils Bash personnels. Le dépôt Git reste à la
-racine. Chaque outil est autonome, décrit dans son `tool.info` et expose ses
-commandes sous forme de fichiers séparés.
+racine. Chaque outil est autonome et expose ses commandes sous forme de
+fichiers séparés.
 
 ## Utilisation
 
@@ -28,18 +28,27 @@ couleur dans un terminal. `NO_COLOR=1` ou `CLICOLOR=0` désactive les couleurs.
 _base/bashtools.sh                 couleurs, aide, métadonnées et dispatch
 bash-tools.sh                      entrée du registre
 <tool>/
-  tool.info                        nom lisible et description du tool
-  <tool>.exec.sh                   lanceur direct, charge _base
+  <tool>.exec.sh                   metadata du tool + lanceur, charge _base
   commands/<command>.sh            point d’entrée de commande
-  commands/<command>.description   description utilisée dans les helps
   tests/                           tests propres au tool
   dependencies/                    listes de commandes d’installation
 ```
 
 `main.sh` est la commande par défaut. Les IDs sont les noms des dossiers et
 des fichiers de commande. Ils sont en minuscules, sans espaces, et utilisent
-des tirets pour séparer les mots. Chaque commande a son propre fichier `.sh` et
-sa description voisine.
+des tirets pour séparer les mots. Chaque commande a son propre fichier `.sh`.
+Les métadonnées sont des commentaires Bash, lus sans évaluer le script :
+
+```bash
+#@name: Kill Port
+#@description: Find and stop processes listening on a port.
+#@meta: category=system
+#@meta: system-impact=high
+```
+
+Les scripts de commande utilisent la même syntaxe, généralement avec
+`#@description: ...`. Une clé peut utiliser `:` ou `=`; les clés répétées
+comme `#@meta:` sont conservées et affichées dans l’aide de l’outil.
 
 ## Dépendances
 
@@ -56,6 +65,6 @@ nom du langage correspondant dans le fichier.
 
 ## Outils enregistrés
 
-`bash-tools.sh --help` lit les noms et descriptions depuis chaque `tool.info`.
-`bash-tools.sh <tool> --help` affiche la description du tool et les descriptions
-des commandes trouvées sous `commands/`.
+`bash-tools.sh --help` lit les noms et descriptions depuis chaque lanceur.
+`bash-tools.sh <tool> --help` affiche les métadonnées du tool et les
+descriptions trouvées dans les commentaires des commandes.

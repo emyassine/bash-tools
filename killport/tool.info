@@ -1,2 +1,0 @@
-name=Kill Port
-description=Find and stop processes listening on a TCP/UDP port.

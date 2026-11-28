@@ -1,4 +1,5 @@
 #!/bin/bash
+#@description: Install or manage the anti-flood systemd service; --daemon and --release are runtime modes.
 
 DEVICE="/dev/input/event0"
 KEY_CODE="106"

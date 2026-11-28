@@ -1,4 +1,5 @@
 #!/bin/bash
+#@description: Stop the process listening on the requested port.
 
 # Usage: ./killport.sh 8000
 port=$1

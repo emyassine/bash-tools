@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#@description: Install Star Wars and configure its launcher.
 # Usage:
 #   ./install-star-wars.sh                 Choose a game interactively
 #   ./install-star-wars.sh phantom-menace  Install The Phantom Menace

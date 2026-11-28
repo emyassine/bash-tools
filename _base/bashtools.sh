@@ -13,23 +13,41 @@ else
 fi
 
 bt_error() { printf '%s%sError:%s %s\n' "$BT_RED" "$BT_BOLD" "$BT_RESET" "$*" >&2; }
-bt_meta() { # FILE KEY; values are plain text, never evaluated as shell code.
+bt_comment_meta() { # FILE KEY; parse #@key: value or #@key=value comments, never evaluate them.
     local file=$1 key=$2
     [[ -f $file ]] || return 0
-    awk -F= -v key="$key" '$1 == key { sub(/^[^=]*=/, ""); print; exit }' "$file"
+    awk -v want="$key" '
+        /^#@/ {
+            line = $0
+            sub(/^#@/, "", line)
+            eq = index(line, "=")
+            colon = index(line, ":")
+            if (!eq) sep = colon
+            else if (!colon || eq < colon) sep = eq
+            else sep = colon
+            if (!sep || substr(line, 1, sep - 1) != want) next
+            value = substr(line, sep + 1)
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            print value
+        }
+    ' "$file"
 }
-bt_tool_name() { bt_meta "$1/tool.info" name; }
-bt_tool_description() { bt_meta "$1/tool.info" description; }
-bt_command_description() {
-    local file="$1/commands/$2.description"
-    [[ -f $file ]] && cat -- "$file"
+bt_tool_file() { printf '%s/%s.exec.sh' "$1" "${1##*/}"; }
+bt_tool_name() {
+    local name
+    name=$(bt_comment_meta "$(bt_tool_file "$1")" name)
+    printf '%s' "${name:-${1##*/}}"
 }
+bt_tool_description() { bt_comment_meta "$(bt_tool_file "$1")" description; }
+bt_tool_metadata() { bt_comment_meta "$(bt_tool_file "$1")" meta; }
+bt_command_description() { bt_comment_meta "$1/commands/$2.sh" description; }
 
 bt_list_tools() {
     local dir id name description
     printf '\n%s%sTOOLS%s\n' "$BT_BOLD" "$BT_MAGENTA" "$BT_RESET"
     for dir in "$BT_ROOT"/*/; do
-        [[ -f "$dir/tool.info" && -f "$dir/commands/main.sh" ]] || continue
+        [[ -f "$(bt_tool_file "${dir%/}")" && -f "$dir/commands/main.sh" ]] || continue
         id=${dir%/}; id=${id##*/}
         name=$(bt_tool_name "$dir")
         description=$(bt_tool_description "$dir")
@@ -53,11 +71,18 @@ bt_general_help() {
 }
 
 bt_tool_help() {
-    local dir=$1 id=${1##*/} name description file command desc
+    local dir=$1 id=${1##*/} name description metadata file command desc
     name=$(bt_tool_name "$dir")
     description=$(bt_tool_description "$dir")
+    metadata=$(bt_tool_metadata "$dir")
     printf '%s%s%s%s  %s%s\n' "$BT_BOLD" "$BT_BLUE" "$name" "$BT_RESET" "$id" "$BT_RESET"
     printf '\n%s\n' "$description"
+    if [[ -n $metadata ]]; then
+        printf '\n%sMETADATA%s\n' "$BT_BOLD" "$BT_RESET"
+        while IFS= read -r desc; do
+            [[ -n $desc ]] && printf '  %s%s%s\n' "$BT_DIM" "$desc" "$BT_RESET"
+        done <<< "$metadata"
+    fi
     printf '\n%sUSAGE%s\n  %sbash-tools.sh %s [command] [arguments...]%s\n' "$BT_BOLD" "$BT_RESET" "$BT_GREEN" "$id" "$BT_RESET"
     printf '\n%sCOMMANDS%s\n' "$BT_BOLD" "$BT_RESET"
     printf '  %s%-22s%s %s\n' "$BT_CYAN" '(default)' "$BT_RESET" "$(bt_command_description "$dir" main)"
@@ -79,7 +104,7 @@ bt_dispatch() {
     fi
     shift
     dir="$BT_ROOT/$tool"
-    if [[ ! -d $dir || ! -f $dir/tool.info || ! -f $dir/commands/main.sh ]]; then
+    if [[ ! -d $dir || ! -f "$(bt_tool_file "$dir")" || ! -f $dir/commands/main.sh ]]; then
         bt_error "Unknown tool '$tool'."
         bt_list_tools >&2
         return 2

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+#@description: Shift SRT subtitle timings, with backups and undo commands.
 # srt-shift.sh - shift the timing of SRT subtitle files, safely.
 #
 # Safety design:
