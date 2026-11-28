@@ -18,6 +18,8 @@
 # Dependencies: bash, awk, coreutils (all present on a default Debian install).
 
 set -Eeuo pipefail
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$SCRIPT_DIR/../_base/bashtools.sh"
 export LC_ALL=C
 
 PROG=${0##*/}
@@ -130,44 +132,45 @@ err() { printf '%s: %s\n' "$PROG" "$*" >&2; }
 die() { err "$*"; exit 2; }
 
 usage() {
-  cat <<USAGE
-Usage: $PROG [options] PATH...
+  printf '%s%sUsage:%s %s [options] PATH...\n' "$BT_BOLD" "$BT_CYAN" "$BT_RESET" "$PROG"
+  cat <<'USAGE'
 
-Shift the timing of SRT subtitle files. PATH can be .srt files or directories (searched
-recursively). If you give a media file (e.g. song.webm), the matching .srt next
-to it is found and you are asked whether to use it instead.
+Shift the timing of SRT subtitle files. PATH can be .srt files or directories
+(searched recursively). If you give a media file (e.g. song.webm), the matching
+.srt next to it is found and you are asked whether to use it instead.
 
-Shift options:
+USAGE
+  printf '%s%sShift options:%s\n' "$BT_BOLD" "$BT_BLUE" "$BT_RESET"
+  cat <<'USAGE'
   --add=VALUE        Delay subtitles by VALUE (cues appear later)
   --sub=VALUE        Make subtitles earlier by VALUE (cues appear sooner)
   --from=TIME        Only shift cues that start at or after TIME
   --until=TIME       Only shift cues that start before TIME
-  --strict           Refuse (leave the file untouched) if any time would go
-                     below 00:00:00,000. Default: clamp those times to zero
-                     and print a warning (a cue that ends up entirely before
-                     zero becomes zero-length, i.e. invisible)
+  --strict           Refuse if any time would go below 00:00:00,000. Default:
+                     clamp those times to zero and print a warning.
   -n, --dry-run      Show what would change, write nothing
   -y, --yes          Do not ask for confirmation when several files are given
-
-Revert options:
+USAGE
+  printf '\n%s%sRevert options:%s\n' "$BT_BOLD" "$BT_BLUE" "$BT_RESET"
+  cat <<'USAGE'
       --undo         Restore the previous version of each file (one step)
       --undo-all     Restore the very first original of each file
       --history      Show saved backups for each file
   -f, --force        Allow --undo even if the file was modified since the shift
 
 VALUE accepts: 16s  1600ms  1.5s  2m  1h  -2s  00:16  00:00:16,500
-TIME  accepts: the same formats, not negative.
+TIME accepts the same formats, but cannot be negative.
 Options can be written as --add=16s or --add 16s. --add and --sub accumulate.
-
-Examples:
+USAGE
+  printf '\n%s%sExamples:%s\n' "$BT_BOLD" "$BT_BLUE" "$BT_RESET"
+  cat <<USAGE
   $PROG --add=16s song.srt
   $PROG --sub=1600ms song.srt
-  $PROG --add=15s --from=00:00:15,950 song.srt   # fix only the later cues
+  $PROG --add=15s --from=00:00:15,950 song.srt
   $PROG --dry-run --add=2s ~/Music/subs/
   $PROG --undo song.srt
-
-Backups: $STATE_ROOT
 USAGE
+  printf '\n%sBackups:%s %s\n' "$BT_DIM" "$BT_RESET" "$STATE_ROOT"
 }
 
 cleanup() {
