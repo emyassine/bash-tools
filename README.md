@@ -1,10 +1,9 @@
 # bash-tools
 
-Un registre unique pour les outils Bash personnels. Le dépôt Git reste à la
-racine. Chaque outil est autonome et expose ses commandes sous forme de
-fichiers séparés.
+A single registry for personal Bash tools. The Git repository lives at the
+root. Each tool is self-contained and exposes its commands as separate files.
 
-## Utilisation
+## Usage
 
 ```bash
 ./bash-tools.sh killport 8000
@@ -14,30 +13,29 @@ fichiers séparés.
 ./bash-tools.sh mariadb --help
 ```
 
-La forme courte lance `commands/main.sh` et transmet tous les arguments :
-`bash-tools.sh killport 8000`. Si le premier argument après l’outil correspond
-à un fichier de commande, le registre lance cette commande. Chaque outil a
-aussi un lanceur direct, par exemple `killport/killport.exec.sh 8000`.
+The short form runs `commands/main.sh` and passes all arguments through:
+`bash-tools.sh killport 8000`. If the first argument after the tool matches a
+command file, the registry runs that command instead. Each tool also has a
+direct launcher, for example `killport/killport.exec.sh 8000`.
 
-Les helps généraux et par outil affichent les descriptions et commandes en
-couleur dans un terminal. `NO_COLOR=1` ou `CLICOLOR=0` désactive les couleurs.
+General and per-tool help show descriptions and commands in color in a
+terminal. Set `NO_COLOR=1` or `CLICOLOR=0` to disable colors.
 
-## Structure
+## Layout
 
 ```text
-_base/bashtools.sh                 couleurs, aide, métadonnées et dispatch
-bash-tools.sh                      entrée du registre
+_base/bashtools.sh                 shared colors, help, metadata, and dispatch
+bash-tools.sh                      registry entry point
 <tool>/
-  <tool>.exec.sh                   metadata du tool + lanceur, charge _base
-  commands/<command>.sh            point d’entrée de commande
-  tests/                           tests propres au tool
-  dependencies/                    listes de commandes d’installation
+  <tool>.exec.sh                   tool metadata and launcher; loads _base
+  commands/<command>.sh            command entry point
+  tests/                           tool-specific tests
+  dependencies/                    installation command lists
 ```
 
-`main.sh` est la commande par défaut. Les IDs sont les noms des dossiers et
-des fichiers de commande. Ils sont en minuscules, sans espaces, et utilisent
-des tirets pour séparer les mots. Chaque commande a son propre fichier `.sh`.
-Les métadonnées sont des commentaires Bash, lus sans évaluer le script :
+`main.sh` is the default command. Tool and command IDs match their directory
+and file names. Use lowercase kebab-case IDs. Each command has its own `.sh`
+file. Metadata is stored in Bash comments and read without evaluating scripts:
 
 ```bash
 #@name: Kill Port
@@ -46,25 +44,24 @@ Les métadonnées sont des commentaires Bash, lus sans évaluer le script :
 #@meta: system-impact=high
 ```
 
-Les scripts de commande utilisent la même syntaxe, généralement avec
-`#@description: ...`. Une clé peut utiliser `:` ou `=`; les clés répétées
-comme `#@meta:` sont conservées et affichées dans l’aide de l’outil.
+Command scripts use the same syntax, usually with `#@description: ...`. A
+metadata key can use `:` or `=`, and repeated keys such as `#@meta:` are kept
+and shown in the tool help.
 
-## Dépendances
+## Dependencies
 
-Les fichiers `dependencies/<tool>.dependencies.<language>.txt` contiennent des
-commandes d’installation, une commande par ligne. Ce sont des notes à lire et
-exécuter explicitement : le registre ne les lance pas. Les dépendances
-installables dans l’espace utilisateur sont préférées quand elles conviennent.
+Files named `dependencies/<tool>.dependencies.<language>.txt` contain
+installation commands, one per line. They are instructions to review and run
+explicitly; the registry does not execute them. Prefer userland installations
+when they fit.
 
-Les listes actuelles sont écrites pour Debian/Ubuntu. Pour un autre système,
-ajouter un suffixe de plateforme, par exemple
-`killport.dependencies.bash.arch.txt`; garder les variantes Bash valides et
-les séparer par plateforme. Les commandes Python, Rust ou autres utilisent le
-nom du langage correspondant dans le fichier.
+The current lists target Debian/Ubuntu. For another platform, add a platform
+suffix, for example `killport.dependencies.bash.arch.txt`, and keep each
+platform's Bash commands in its own file. Use the corresponding language name
+for Python, Rust, or other dependency commands.
 
-## Outils enregistrés
+## Help
 
-`bash-tools.sh --help` lit les noms et descriptions depuis chaque lanceur.
-`bash-tools.sh <tool> --help` affiche les métadonnées du tool et les
-descriptions trouvées dans les commentaires des commandes.
+`bash-tools.sh --help` reads tool names and descriptions from each launcher.
+`bash-tools.sh <tool> --help` shows the tool metadata and descriptions read
+from command comments.
