@@ -7,7 +7,7 @@ set -euo pipefail
 # Fetch the repos belonging to your entities (your user + your orgs) and put
 # them in their own folders WITHOUT ever crushing local data.
 #
-# Config  : <this script>.conf (JSON, auto-generated on 1st run)
+# Config  : ./syncor.json (in the current working directory)
 # Token   : env GITHUB_TOKEN > env GT > GITHUB_TOKEN in the config file
 #
 # Usage examples:
@@ -20,12 +20,13 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
-CONF_FILE="${SCRIPT_PATH}.conf"
+CONF_FILE="${PWD}/syncor.json"
 
 # Remember what was injected from the environment BEFORE the config is read,
 # so that the environment always wins over the config file.
 ENV_TOKEN="${GITHUB_TOKEN:-${GT:-}}"
 ENV_PROJECTS_DIR="${PROJECTS_DIR:-}"
+CLI_PROJECTS_DIR=""
 
 DRY_RUN=0
 ONLY_ENTITY=""
@@ -38,10 +39,12 @@ Usage: ${SCRIPT_NAME} [options]
 Options:
   -n, --dry-run        Show the plan (what will be cloned / updated) and stop
   -o, --only NAME      Only process the entity NAME (ex: my-org)
+  -d, --projects-dir DIR  Where repos go (default: current directory)
       --no-color       Disable colors
   -h, --help           Show this help
 
 Config file : ${CONF_FILE}
+Projects dir: --projects-dir > env PROJECTS_DIR > config > current directory
 Token order : env GITHUB_TOKEN, then env GT, then the config file
 Example     : GT="ghp_xxx" ${SCRIPT_NAME} --dry-run
 EOF
@@ -52,10 +55,13 @@ while [[ $# -gt 0 ]]; do
         -h|--help)    usage; exit 0 ;;
         -n|--dry-run) DRY_RUN=1; shift ;;
         -o|--only)
-            [[ $# -ge 2 ]] || { echo "Error: --only needs a value" >&2; exit 2; }
+            [[ $# -ge 2 ]] || { printf '[ERROR] %s\n' '--only needs a value' >&2; exit 2; }
             ONLY_ENTITY="$2"; shift 2 ;;
+        -d|--projects-dir)
+            [[ $# -ge 2 ]] || { printf '[ERROR] %s\n' '--projects-dir needs a value' >&2; exit 2; }
+            CLI_PROJECTS_DIR="$2"; shift 2 ;;
         --no-color)   FORCE_NO_COLOR=1; shift ;;
-        *) echo "Error: unknown option '$1' (try --help)" >&2; exit 2 ;;
+        *) printf '[ERROR] Unknown option %q (try --help)\n' "$1" >&2; exit 2 ;;
     esac
 done
 
@@ -69,10 +75,22 @@ else
     BLUE=''; CYAN=''; MAGENTA=''
 fi
 
-error() { printf '%s%sError:%s %s\n' "$RED" "$BOLD" "$RESET" "$*" >&2; }
-info()  { printf '%s[INFO]%s %s\n' "$BLUE" "$RESET" "$*"; }
-ok()    { printf '%s[OK]%s   %s\n' "$GREEN" "$RESET" "$*"; }
-warn()  { printf '%s[WARN]%s %s\n' "$YELLOW" "$RESET" "$*"; }
+log_lines() {
+    local color="$1" label="$2" message="$3" first=1 line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$first" == 1 ]]; then
+            printf '%s%s%s %s\n' "$color" "$label" "$RESET" "$line"
+            first=0
+        else
+            # Reserve the width of the longest severity label, [WARNING], plus a space.
+            printf '          %s\n' "$line"
+        fi
+    done <<< "$message"
+}
+error() { log_lines "${RED}${BOLD}" '[ERROR]' "$*" >&2; }
+info()  { log_lines "$BLUE" '[INFO]' "$*"; }
+ok()    { log_lines "$GREEN" '[OK]' "$*"; }
+warn()  { log_lines "$YELLOW" '[WARNING]' "$*"; }
 step()  { printf '\n%s%s== %s ==%s\n' "$BOLD" "$CYAN" "$*" "$RESET"; }
 say()   { printf '%s\n' "$*"; }
 die()   { error "$*"; exit 1; }
@@ -107,16 +125,10 @@ need_cmd base64
 need_cmd jq
 
 # ----------------------------------------------------------------------------
-# JSON config in a .conf file: generate it when missing, then read it with jq
+# JSON config: generate it when missing, then read it with jq
 # ----------------------------------------------------------------------------
 generate_config() {
-    cat > "$CONF_FILE" <<EOF
-{
-  "projects_dir": "${HOME}/Projects",
-  "github_token": "",
-  "entities": []
-}
-EOF
+    jq -n '{projects_dir:"", github_token:"", entities:[]}' > "$CONF_FILE"
     chmod 600 "$CONF_FILE"
 }
 
@@ -130,15 +142,19 @@ fi
 if ! jq -e 'type == "object" and ((.entities // []) | type == "array")' "$CONF_FILE" >/dev/null; then
     die "Invalid JSON config in ${CONF_FILE} (expected an object with an entities array)"
 fi
-PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
+CONFIG_PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
 CONFIG_TOKEN="$(jq -r '.github_token // empty' "$CONF_FILE")"
 mapfile -t ENTITY_LINES < <(jq -r '.entities[]? | [.name // "", .kind // "", .folder // ""] | @tsv' "$CONF_FILE")
 
 # Environment wins over the config file
+PROJECTS_DIR="$CONFIG_PROJECTS_DIR"
 if [[ -n "$ENV_PROJECTS_DIR" ]]; then
     PROJECTS_DIR="$ENV_PROJECTS_DIR"
 fi
-[[ -n "$PROJECTS_DIR" ]] || PROJECTS_DIR="${HOME}/Projects"
+if [[ -n "$CLI_PROJECTS_DIR" ]]; then
+    PROJECTS_DIR="$CLI_PROJECTS_DIR"
+fi
+[[ -n "$PROJECTS_DIR" ]] || PROJECTS_DIR="$PWD"
 
 TOKEN=""
 TOKEN_SRC="none"
@@ -177,14 +193,15 @@ if [[ ${#E_NAME[@]} -eq 0 ]]; then
         die "Entity '${ONLY_ENTITY}' not found in ${CONF_FILE}"
     fi
     if [[ "$CONF_STATE" == "just created" ]]; then
-        info "Hi! First run, so I created a fresh config for you:"
-        info "  ${CONF_FILE}"
-        info "Keep this file private if you add a GitHub token (permissions are set to 600)."
-        info "It has no entities yet. Open it and add objects to the entities array"
-        info "(and your token if you want private repos), then run me again."
+        info "Hi! First run, so I created a fresh config for you:
+${CONF_FILE}
+Keep this file private if you add a GitHub token (permissions are set to 600).
+It has no entities yet. Add objects to the entities array, then run me again."
         exit 0
     fi
-    die "No entities configured in ${CONF_FILE} (fill the entities array)"
+    warn "No entities configured in ${CONF_FILE}.
+Add objects to the entities array before syncing. No sync was started."
+    exit 0
 fi
 
 # ----------------------------------------------------------------------------
@@ -545,8 +562,8 @@ for i in "${!E_NAME[@]}"; do
         PLAN_PRIV=$((PLAN_PRIV + n_priv))
         ok "${entity}: ${n_total} repo(s) (${n_priv} private), ${n_new} new, $((n_total - n_new)) already local"
         if [[ -n "$TOKEN" && "$n_priv" -eq 0 && "$n_total" -gt 0 ]]; then
-            warn "${entity}: 0 private repos visible. Fine if it has none, otherwise the token lacks 'repo' scope,"
-            warn "           or is not authorized for this org (SAML SSO: GitHub > Settings > Tokens > Configure SSO)."
+            warn "${entity}: 0 private repos visible. Fine if it has none, otherwise the token lacks 'repo' scope,
+or is not authorized for this org (SAML SSO: GitHub > Settings > Tokens > Configure SSO)."
         fi
     else
         E_OK[$i]=0
