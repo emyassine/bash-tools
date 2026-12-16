@@ -1,0 +1,604 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ----------------------------------------------------------------------------
+# syncor.sh
+#
+# Fetch the repos belonging to your entities (your user + your orgs) and put
+# them in their own folders WITHOUT ever crushing local data.
+#
+# Config  : <this script>.conf (ex: syncor.sh.conf, auto-generated on 1st run)
+# Token   : env GITHUB_TOKEN > env GT > GITHUB_TOKEN in the config file
+#
+# Usage examples:
+#   ./syncor.sh                      # normal run
+#   ./syncor.sh --dry-run            # only show the plan, touch nothing
+#   ./syncor.sh --only my-org        # only one entity
+#   GT="ghp_xxx" ./syncor.sh         # inject the token for this run only
+#   GITHUB_TOKEN="ghp_xxx" ./syncor.sh
+# ----------------------------------------------------------------------------
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
+CONF_FILE="${SCRIPT_PATH}.conf"
+
+# Remember what was injected from the environment BEFORE the config is read,
+# so that the environment always wins over the config file.
+ENV_TOKEN="${GITHUB_TOKEN:-${GT:-}}"
+ENV_PROJECTS_DIR="${PROJECTS_DIR:-}"
+
+DRY_RUN=0
+ONLY_ENTITY=""
+FORCE_NO_COLOR=0
+
+usage() {
+    cat <<EOF
+Usage: ${SCRIPT_NAME} [options]
+
+Options:
+  -n, --dry-run        Show the plan (what will be cloned / updated) and stop
+  -o, --only NAME      Only process the entity NAME (ex: my-org)
+      --no-color       Disable colors
+  -h, --help           Show this help
+
+Config file : ${CONF_FILE}
+Token order : env GITHUB_TOKEN, then env GT, then the config file
+Example     : GT="ghp_xxx" ${SCRIPT_NAME} --dry-run
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)    usage; exit 0 ;;
+        -n|--dry-run) DRY_RUN=1; shift ;;
+        -o|--only)
+            [[ $# -ge 2 ]] || { echo "Error: --only needs a value" >&2; exit 2; }
+            ONLY_ENTITY="$2"; shift 2 ;;
+        --no-color)   FORCE_NO_COLOR=1; shift ;;
+        *) echo "Error: unknown option '$1' (try --help)" >&2; exit 2 ;;
+    esac
+done
+
+# Enable ANSI colors only when stdout is a TTY and color output is not disabled
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${CLICOLOR:-1}" != 0 && "$FORCE_NO_COLOR" == 0 ]]; then
+    RESET=$'\033[0m'; BOLD=$'\033[1m'; DIM=$'\033[2m'
+    RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'; CYAN=$'\033[36m'; MAGENTA=$'\033[35m'
+else
+    RESET=''; BOLD=''; DIM=''; RED=''; GREEN=''; YELLOW=''
+    BLUE=''; CYAN=''; MAGENTA=''
+fi
+
+error() { printf '%s%sError:%s %s\n' "$RED" "$BOLD" "$RESET" "$*" >&2; }
+info()  { printf '%s[INFO]%s %s\n' "$BLUE" "$RESET" "$*"; }
+ok()    { printf '%s[OK]%s   %s\n' "$GREEN" "$RESET" "$*"; }
+warn()  { printf '%s[WARN]%s %s\n' "$YELLOW" "$RESET" "$*"; }
+step()  { printf '\n%s%s== %s ==%s\n' "$BOLD" "$CYAN" "$*" "$RESET"; }
+say()   { printf '%s\n' "$*"; }
+die()   { error "$*"; exit 1; }
+
+# ----------------------------------------------------------------------------
+# Banner
+# ----------------------------------------------------------------------------
+print_banner() {
+    printf '%s' "$MAGENTA"
+    cat <<'EOF'
+  ____
+ / ___| _   _ _ __   ___ ___  _ __
+ \___ \| | | | '_ \ / __/ _ \| '__|
+  ___) | |_| | | | | (_| (_) | |
+ |____/ \__, |_| |_|\___\___/|_|
+        |___/
+EOF
+    printf '%s' "$RESET"
+    say "  ${DIM}Your repos, everywhere, and nothing gets crushed. Promise.${RESET}"
+}
+
+# ----------------------------------------------------------------------------
+# Required tools
+# ----------------------------------------------------------------------------
+need_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+}
+
+need_cmd git
+need_cmd curl
+need_cmd base64
+if ! command -v jq >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    die "Missing required JSON parser: install jq or python3"
+fi
+
+# ----------------------------------------------------------------------------
+# Config file: generate it when missing, then source it
+# ----------------------------------------------------------------------------
+generate_config() {
+    cat > "$CONF_FILE" <<EOF
+# ${SCRIPT_NAME}.conf - configuration for ${SCRIPT_NAME}
+# This file is sourced by bash, so keep it valid shell syntax.
+#
+# Token priority (first one found wins):
+#   1. env GITHUB_TOKEN   ex: GITHUB_TOKEN="ghp_xxx" ./${SCRIPT_NAME}
+#   2. env GT (short)     ex: GT="ghp_xxx" ./${SCRIPT_NAME}
+#   3. GITHUB_TOKEN below
+#
+# Keep this file private (chmod 600), it may contain your token.
+# Never commit it.
+
+# Root folder where all entity folders will be created
+PROJECTS_DIR="${HOME}/Projects"
+
+# GitHub personal access token (needs 'repo' scope for private repos)
+GITHUB_TOKEN=""
+
+# One line per entity:  "github_name|kind|local_folder"
+#   kind is 'org' or 'user'
+#   local_folder is relative to PROJECTS_DIR
+#
+# Uncomment and edit the examples below, or add your own lines.
+ENTITIES=(
+    # "my-github-org|org|01-my-github-org"
+    # "my-github-user|user|02-my-github-user"
+)
+EOF
+    chmod 600 "$CONF_FILE"
+}
+
+CONF_STATE="found"
+if [[ ! -f "$CONF_FILE" ]]; then
+    generate_config
+    CONF_STATE="just created"
+fi
+
+# Defaults in case the config file forgets something
+PROJECTS_DIR=""
+GITHUB_TOKEN=""
+GT=""
+ENTITIES=()
+
+# shellcheck disable=SC1090
+source "$CONF_FILE"
+
+# Environment wins over the config file
+if [[ -n "$ENV_PROJECTS_DIR" ]]; then
+    PROJECTS_DIR="$ENV_PROJECTS_DIR"
+fi
+[[ -n "$PROJECTS_DIR" ]] || PROJECTS_DIR="${HOME}/Projects"
+
+TOKEN=""
+TOKEN_SRC="none"
+if [[ -n "$ENV_TOKEN" ]]; then
+    TOKEN="$ENV_TOKEN"; TOKEN_SRC="environment (GITHUB_TOKEN or GT)"
+elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    TOKEN="$GITHUB_TOKEN"; TOKEN_SRC="config file"
+elif [[ -n "${GT:-}" ]]; then
+    TOKEN="$GT"; TOKEN_SRC="config file (GT)"
+fi
+
+mask_token() {
+    local t="$1"
+    if [[ -z "$t" ]]; then printf '(none)'; return; fi
+    printf '%s...(%d chars)' "${t:0:4}" "${#t}"
+}
+
+# ----------------------------------------------------------------------------
+# Parse entities
+# ----------------------------------------------------------------------------
+E_NAME=(); E_KIND=(); E_DIR=(); E_LIST=(); E_OK=()
+
+for line in "${ENTITIES[@]}"; do
+    IFS='|' read -r e_name e_kind e_dir <<< "$line"
+    [[ -n "${e_name:-}" && -n "${e_kind:-}" && -n "${e_dir:-}" ]] \
+        || die "Bad ENTITIES line in ${CONF_FILE}: '${line}' (expected name|kind|folder)"
+    [[ "$e_kind" == "org" || "$e_kind" == "user" ]] \
+        || die "Bad kind '${e_kind}' for '${e_name}' in ${CONF_FILE} (use org or user)"
+    if [[ -n "$ONLY_ENTITY" && "$e_name" != "$ONLY_ENTITY" ]]; then
+        continue
+    fi
+    E_NAME+=("$e_name"); E_KIND+=("$e_kind"); E_DIR+=("$e_dir")
+    E_LIST+=(""); E_OK+=(1)
+done
+
+if [[ ${#E_NAME[@]} -eq 0 ]]; then
+    if [[ -n "$ONLY_ENTITY" ]]; then
+        die "Entity '${ONLY_ENTITY}' not found in ${CONF_FILE}"
+    fi
+    if [[ "$CONF_STATE" == "just created" ]]; then
+        info "Hi! First run, so I created a fresh config for you:"
+        info "  ${CONF_FILE}"
+        info "It has no entities yet. Open it, add your orgs/users in ENTITIES"
+        info "(and your token if you want private repos), then run me again."
+        exit 0
+    fi
+    die "No entities configured in ${CONF_FILE} (fill the ENTITIES list)"
+fi
+
+# ----------------------------------------------------------------------------
+# Auth + git behaviour
+# ----------------------------------------------------------------------------
+auth_args=()
+if [[ -n "$TOKEN" ]]; then
+    auth_args=(-H "Authorization: Bearer ${TOKEN}")
+    basic_auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w 0)"
+    export GIT_CONFIG_COUNT=1
+    export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+    export GIT_CONFIG_VALUE_0="Authorization: Basic ${basic_auth}"
+fi
+
+# Never hang on a password prompt, abort stalled transfers (< 1KB/s for 60s)
+export GIT_TERMINAL_PROMPT=0
+export GIT_HTTP_LOW_SPEED_LIMIT=1000
+export GIT_HTTP_LOW_SPEED_TIME=60
+
+# ----------------------------------------------------------------------------
+# Counters, interrupt handling, summary
+# ----------------------------------------------------------------------------
+C_CLONED=0; C_UPDATED=0; C_UPTODATE=0; C_SKIPPED=0; C_FAILED=0
+CURRENT_PARTIAL=""
+START_TS=$SECONDS
+
+print_summary() {
+    local elapsed=$((SECONDS - START_TS))
+    step "Summary"
+    say "  Cloned (new)        : ${C_CLONED}"
+    say "  Fast-forwarded      : ${C_UPDATED}"
+    say "  Already up to date  : ${C_UPTODATE}"
+    say "  Skipped (protected) : ${C_SKIPPED}"
+    say "  Failed              : ${C_FAILED}"
+    say "  Time                : ${elapsed}s"
+}
+
+on_interrupt() {
+    printf '\n'
+    warn "Interrupted (Ctrl-C). No worries, nothing local was overwritten."
+    if [[ -n "$CURRENT_PARTIAL" && -d "$CURRENT_PARTIAL" ]]; then
+        rm -rf -- "$CURRENT_PARTIAL"
+        warn "Removed the half-downloaded clone: ${CURRENT_PARTIAL}"
+        warn "Just run me again, I will redo that one from scratch."
+    fi
+    print_summary
+    exit 130
+}
+trap on_interrupt INT TERM
+
+# ----------------------------------------------------------------------------
+# GitHub API
+# ----------------------------------------------------------------------------
+API_BODY=""
+API_CODE=""
+
+# GET an API url, set API_BODY and API_CODE, return 0 only on HTTP 2xx
+api_get() {
+    local resp
+    if ! resp="$(curl -sSL --max-time 40 -w $'\n%{http_code}' \
+            -H "Accept: application/vnd.github+json" \
+            ${auth_args[@]+"${auth_args[@]}"} "$1" 2>&1)"; then
+        API_CODE="000"; API_BODY="$resp"
+        return 1
+    fi
+    API_CODE="${resp##*$'\n'}"
+    API_BODY="${resp%$'\n'*}"
+    [[ "$API_CODE" == 2* ]]
+}
+
+# Number of items in the JSON array on stdin (raw page size, for pagination)
+json_len() {
+    if command -v jq >/dev/null 2>&1; then
+        jq 'length'
+    else
+        python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'
+    fi
+}
+
+# Read a JSON array on stdin, print "name<TAB>clone_url<TAB>private" per repo.
+# Optional $1: keep only repos whose owner login equals it (case-insensitive).
+parse_repos() {
+    local owner="${1:-}"
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg owner "$owner" '.[]
+            | select($owner == "" or ((.owner.login // "") | ascii_downcase) == ($owner | ascii_downcase))
+            | [.name, .clone_url, ((.private // false) | tostring)] | @tsv'
+    else
+        python3 -c '
+import json, sys
+owner = sys.argv[1].lower()
+for r in json.load(sys.stdin):
+    name = r.get("name") or ""
+    url = r.get("clone_url") or ""
+    login = ((r.get("owner") or {}).get("login") or "").lower()
+    if owner and login != owner:
+        continue
+    if name and url:
+        print(name + "\t" + url + "\t" + str(bool(r.get("private"))).lower())
+' "$owner"
+    fi
+}
+
+explain_api_error() {
+    local entity="$1"
+    case "$API_CODE" in
+        000) warn "Network problem while asking GitHub about '${entity}' (is the connection up?)" >&2 ;;
+        401) warn "GitHub says the token is invalid or expired (HTTP 401). Check it in ${CONF_FILE}" >&2 ;;
+        403) warn "GitHub refused (HTTP 403): rate limit hit or token lacks permission. A token raises the limit a lot." >&2 ;;
+        404) warn "Entity '${entity}' not found (HTTP 404). Typo, or private and the token has no access?" >&2 ;;
+        *)   warn "GitHub answered HTTP ${API_CODE} for '${entity}'" >&2 ;;
+    esac
+}
+
+# Walk every page of an API list url. $1 base url, $2 owner filter (or ""),
+# $3 entity name (for error messages). Prints "name<TAB>url<TAB>private" lines.
+fetch_paged() {
+    local base="$1" owner="$2" entity="$3" page=1 raw chunk out=""
+    while :; do
+        if ! api_get "${base}&page=${page}"; then
+            explain_api_error "$entity"
+            return 1
+        fi
+        raw="$(printf '%s' "$API_BODY" | json_len)"
+        chunk="$(printf '%s' "$API_BODY" | parse_repos "$owner")"
+        if [[ -n "$chunk" ]]; then
+            out+="${chunk}"$'\n'
+        fi
+        if [[ "$raw" -lt 100 ]]; then
+            break
+        fi
+        page=$((page + 1))
+    done
+    printf '%s' "$out"
+}
+
+# Print the repos of an entity, private ones included when the token allows it
+fetch_entity_repos() {
+    local entity="$1" kind="$2" out
+    if [[ "$kind" == "org" ]]; then
+        fetch_paged "https://api.github.com/orgs/${entity}/repos?per_page=100&type=all" "" "$entity"
+    elif [[ -n "$TOKEN" ]]; then
+        # /user/repos lists the repos of the TOKEN owner, so keep only the ones
+        # owned by the entity we are asked about
+        if ! out="$(fetch_paged "https://api.github.com/user/repos?per_page=100&affiliation=owner" "$entity" "$entity")"; then
+            return 1
+        fi
+        if [[ -n "$out" ]]; then
+            printf '%s' "$out"
+            return 0
+        fi
+        warn "The token owns no repo under '${entity}' (token of another account?). Falling back to PUBLIC repos only." >&2
+        fetch_paged "https://api.github.com/users/${entity}/repos?per_page=100&type=all" "" "$entity"
+    else
+        fetch_paged "https://api.github.com/users/${entity}/repos?per_page=100&type=all" "" "$entity"
+    fi
+}
+
+# ----------------------------------------------------------------------------
+# Sync one repo: clone if missing, otherwise safe fast-forward only
+# ----------------------------------------------------------------------------
+sync_repo() {
+    local idx="$1" total="$2" name="$3" url="$4" dest_dir="$5" priv="${6:-false}"
+    local target="${dest_dir}/${name}"
+    local tag="[${idx}/${total}]"
+    if [[ "$priv" == "true" ]]; then tag="${tag} (private)"; fi
+
+    mkdir -p "$dest_dir"
+
+    # --- Missing locally: clone into a temp dir, then move into place ---
+    if [[ ! -e "$target" ]]; then
+        local tmp="${dest_dir}/.${name}.partial"
+        local progress="--quiet"
+        if [[ -t 2 ]]; then progress="--progress"; fi
+
+        rm -rf -- "$tmp"
+        CURRENT_PARTIAL="$tmp"
+        info "${tag} ${name}: not here yet, cloning (big repos take a while, Ctrl-C is safe)"
+        if git clone "$progress" "$url" "$tmp" </dev/null; then
+            mv -- "$tmp" "$target"
+            CURRENT_PARTIAL=""
+            ok "${tag} ${name}: cloned into ${target}"
+            C_CLONED=$((C_CLONED + 1))
+        else
+            rm -rf -- "$tmp"
+            CURRENT_PARTIAL=""
+            warn "${tag} ${name}: clone failed (network? permissions?), moving on"
+            C_FAILED=$((C_FAILED + 1))
+        fi
+        return 0
+    fi
+
+    # --- Something with that name exists but is not a git repo ---
+    if [[ ! -d "${target}/.git" ]]; then
+        warn "${tag} ${name}: ${target} exists and is NOT a git repo, leaving it alone"
+        C_SKIPPED=$((C_SKIPPED + 1))
+        return 0
+    fi
+
+    # --- Local edits or untracked files: do not touch ---
+    local dirty
+    dirty="$(git -C "$target" status --porcelain </dev/null | wc -l)"
+    if [[ "$dirty" -gt 0 ]]; then
+        warn "${tag} ${name}: ${dirty} local change(s) or untracked file(s), skipped (no overwrite)"
+        C_SKIPPED=$((C_SKIPPED + 1))
+        return 0
+    fi
+
+    info "${tag} ${name}: already here, checking for news"
+    if ! git -C "$target" fetch --all --prune --quiet </dev/null; then
+        warn "${tag} ${name}: fetch failed, moving on"
+        C_FAILED=$((C_FAILED + 1))
+        return 0
+    fi
+
+    local branch
+    branch="$(git -C "$target" symbolic-ref --short HEAD 2>/dev/null || true)"
+    if [[ -z "$branch" ]]; then
+        warn "${tag} ${name}: detached HEAD, not touching it"
+        C_SKIPPED=$((C_SKIPPED + 1))
+        return 0
+    fi
+
+    if ! git -C "$target" rev-parse --verify --quiet "origin/${branch}" >/dev/null 2>&1; then
+        warn "${tag} ${name}: branch '${branch}' has no origin counterpart, skipped"
+        C_SKIPPED=$((C_SKIPPED + 1))
+        return 0
+    fi
+
+    local behind ahead
+    read -r behind ahead < <(git -C "$target" rev-list --left-right --count "origin/${branch}...HEAD" </dev/null)
+
+    if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
+        ok "${tag} ${name}: up to date (${branch})"
+        C_UPTODATE=$((C_UPTODATE + 1))
+    elif [[ "$behind" -gt 0 && "$ahead" -eq 0 ]]; then
+        if git -C "$target" merge --ff-only --quiet "origin/${branch}" </dev/null; then
+            ok "${tag} ${name}: fast-forwarded ${behind} commit(s) (${branch})"
+            C_UPDATED=$((C_UPDATED + 1))
+        else
+            warn "${tag} ${name}: fast-forward failed, manual action needed"
+            C_FAILED=$((C_FAILED + 1))
+        fi
+    elif [[ "$behind" -eq 0 ]]; then
+        ok "${tag} ${name}: up to date, you are ${ahead} commit(s) ahead (${branch}), unpushed work kept"
+        C_UPTODATE=$((C_UPTODATE + 1))
+    else
+        warn "${tag} ${name}: diverged (${ahead} ahead, ${behind} behind on ${branch}), manual action needed"
+        C_SKIPPED=$((C_SKIPPED + 1))
+    fi
+}
+
+# ============================================================================
+# MAIN
+# ============================================================================
+print_banner
+
+step "Setup"
+info "Script       : ${SCRIPT_PATH}"
+info "Config file  : ${CONF_FILE} (${CONF_STATE})"
+info "Projects dir : ${PROJECTS_DIR}"
+info "Token        : $(mask_token "$TOKEN") from ${TOKEN_SRC}"
+info "Entities     : ${#E_NAME[@]} to process"
+if [[ "$DRY_RUN" == 1 ]]; then
+    info "Mode         : DRY RUN (I only look, I do not touch anything)"
+fi
+
+if [[ -z "$TOKEN" ]]; then
+    warn "No token found: private repos will be invisible and GitHub limits you to 60 requests/hour."
+    warn "Fix: GT=\"ghp_xxx\" ${SCRIPT_NAME}   or set GITHUB_TOKEN in ${CONF_FILE}"
+elif [[ "$TOKEN_SRC" == config* ]]; then
+    perms="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || echo "")"
+    if [[ -n "$perms" && "$perms" != "600" && "$perms" != "400" ]]; then
+        warn "Your config holds a token but its permissions are ${perms}. Run: chmod 600 ${CONF_FILE}"
+    fi
+fi
+
+# Ask GitHub who the token belongs to and what it can see (private repos need it)
+check_token() {
+    [[ -n "$TOKEN" ]] || return 0
+    local hdr body code login scopes
+    hdr="$(mktemp)"
+    if ! body="$(curl -sS --max-time 20 -D "$hdr" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${TOKEN}" https://api.github.com/user 2>&1)"; then
+        warn "Could not reach GitHub to verify the token (network?)"
+        rm -f "$hdr"
+        return 0
+    fi
+    code="$(head -n 1 "$hdr" | awk '{print $2}')"
+    scopes="$(grep -i '^x-oauth-scopes:' "$hdr" | head -n 1 | sed 's/^[^:]*:[[:space:]]*//' | tr -d '\r' || true)"
+    rm -f "$hdr"
+    if [[ "$code" != "200" ]]; then
+        warn "GitHub rejected the token (HTTP ${code}). Private repos will NOT be visible. Regenerate it."
+        return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+        login="$(printf '%s' "$body" | jq -r '.login // "?"')"
+    else
+        login="$(printf '%s' "$body" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("login", "?"))')"
+    fi
+    ok "Token is valid, authenticated as '${login}'"
+    if [[ -n "$scopes" ]]; then
+        info "Token scopes: ${scopes}"
+        if [[ ",${scopes// /}," != *",repo,"* ]]; then
+            warn "Classic token WITHOUT the 'repo' scope: private repos are INVISIBLE. Re-create it with 'repo' ticked."
+        fi
+    else
+        info "Fine-grained token: it needs each org/account selected + 'Contents: Read' and 'Metadata: Read'."
+    fi
+}
+check_token
+
+# --- Phase 1: ask GitHub what exists, so we can announce the plan ---
+step "Phase 1/2 - Asking GitHub what exists"
+TOTAL=0
+PLAN_NEW=0
+PLAN_HERE=0
+PLAN_PRIV=0
+
+for i in "${!E_NAME[@]}"; do
+    entity="${E_NAME[$i]}"; kind="${E_KIND[$i]}"
+    dest_dir="${PROJECTS_DIR}/${E_DIR[$i]}"
+    info "Listing repos of ${kind} '${entity}' ..."
+    if list="$(fetch_entity_repos "$entity" "$kind")"; then
+        E_LIST[$i]="$list"
+        n_total=0; n_new=0; n_priv=0
+        while IFS=$'\t' read -r name url priv; do
+            [[ -n "$name" ]] || continue
+            n_total=$((n_total + 1))
+            if [[ "$priv" == "true" ]]; then n_priv=$((n_priv + 1)); fi
+            if [[ ! -e "${dest_dir}/${name}" ]]; then n_new=$((n_new + 1)); fi
+        done <<< "$list"
+        TOTAL=$((TOTAL + n_total))
+        PLAN_NEW=$((PLAN_NEW + n_new))
+        PLAN_HERE=$((PLAN_HERE + n_total - n_new))
+        PLAN_PRIV=$((PLAN_PRIV + n_priv))
+        ok "${entity}: ${n_total} repo(s) (${n_priv} private), ${n_new} new, $((n_total - n_new)) already local"
+        if [[ -n "$TOKEN" && "$n_priv" -eq 0 && "$n_total" -gt 0 ]]; then
+            warn "${entity}: 0 private repos visible. Fine if it has none, otherwise the token lacks 'repo' scope,"
+            warn "           or is not authorized for this org (SAML SSO: GitHub > Settings > Tokens > Configure SSO)."
+        fi
+    else
+        E_OK[$i]=0
+        C_FAILED=$((C_FAILED + 1))
+        warn "${entity}: could not list repos, this entity will be skipped"
+    fi
+done
+
+step "The plan"
+say "  Repos found on GitHub : ${TOTAL} (${PLAN_PRIV} private)"
+say "  To clone (new)        : ${PLAN_NEW}"
+say "  To check / update     : ${PLAN_HERE}"
+say "  Rules                 : never overwrite, never force, only fast-forward clean repos"
+
+if [[ "$DRY_RUN" == 1 ]]; then
+    printf '\n'
+    ok "Dry run finished. Nothing was changed. Remove --dry-run to do it for real."
+    exit 0
+fi
+
+if [[ "$TOTAL" -eq 0 ]]; then
+    warn "Nothing to do."
+    print_summary
+    exit 0
+fi
+
+# --- Phase 2: do the work ---
+step "Phase 2/2 - Syncing"
+idx=0
+for i in "${!E_NAME[@]}"; do
+    [[ "${E_OK[$i]}" == 1 ]] || continue
+    entity="${E_NAME[$i]}"; kind="${E_KIND[$i]}"
+    dest_dir="${PROJECTS_DIR}/${E_DIR[$i]}"
+
+    printf '\n'
+    info "${BOLD}${kind} '${entity}'${RESET} -> ${dest_dir}"
+    while IFS=$'\t' read -r name url priv; do
+        [[ -n "$name" ]] || continue
+        idx=$((idx + 1))
+        sync_repo "$idx" "$TOTAL" "$name" "$url" "$dest_dir" "$priv"
+    done <<< "${E_LIST[$i]}"
+done
+
+print_summary
+
+printf '\n'
+if [[ "$C_FAILED" -eq 0 ]]; then
+    ok "All done. Your repos are where they belong. Go build something great."
+else
+    warn "Done, but ${C_FAILED} item(s) failed. Re-run me, I am idempotent and polite."
+fi
