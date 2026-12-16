@@ -7,7 +7,7 @@ set -euo pipefail
 # Fetch the repos belonging to your entities (your user + your orgs) and put
 # them in their own folders WITHOUT ever crushing local data.
 #
-# Config  : <this script>.conf (ex: syncor.sh.conf, auto-generated on 1st run)
+# Config  : <this script>.conf (JSON, auto-generated on 1st run)
 # Token   : env GITHUB_TOKEN > env GT > GITHUB_TOKEN in the config file
 #
 # Usage examples:
@@ -104,41 +104,18 @@ need_cmd() {
 need_cmd git
 need_cmd curl
 need_cmd base64
-if ! command -v jq >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
-    die "Missing required JSON parser: install jq or python3"
-fi
+need_cmd jq
 
 # ----------------------------------------------------------------------------
-# Config file: generate it when missing, then source it
+# JSON config in a .conf file: generate it when missing, then read it with jq
 # ----------------------------------------------------------------------------
 generate_config() {
     cat > "$CONF_FILE" <<EOF
-# ${SCRIPT_NAME}.conf - configuration for ${SCRIPT_NAME}
-# This file is sourced by bash, so keep it valid shell syntax.
-#
-# Token priority (first one found wins):
-#   1. env GITHUB_TOKEN   ex: GITHUB_TOKEN="ghp_xxx" ./${SCRIPT_NAME}
-#   2. env GT (short)     ex: GT="ghp_xxx" ./${SCRIPT_NAME}
-#   3. GITHUB_TOKEN below
-#
-# Keep this file private (chmod 600), it may contain your token.
-# Never commit it.
-
-# Root folder where all entity folders will be created
-PROJECTS_DIR="${HOME}/Projects"
-
-# GitHub personal access token (needs 'repo' scope for private repos)
-GITHUB_TOKEN=""
-
-# One line per entity:  "github_name|kind|local_folder"
-#   kind is 'org' or 'user'
-#   local_folder is relative to PROJECTS_DIR
-#
-# Uncomment and edit the examples below, or add your own lines.
-ENTITIES=(
-    # "my-github-org|org|01-my-github-org"
-    # "my-github-user|user|02-my-github-user"
-)
+{
+  "projects_dir": "${HOME}/Projects",
+  "github_token": "",
+  "entities": []
+}
 EOF
     chmod 600 "$CONF_FILE"
 }
@@ -149,14 +126,13 @@ if [[ ! -f "$CONF_FILE" ]]; then
     CONF_STATE="just created"
 fi
 
-# Defaults in case the config file forgets something
-PROJECTS_DIR=""
-GITHUB_TOKEN=""
-GT=""
-ENTITIES=()
-
-# shellcheck disable=SC1090
-source "$CONF_FILE"
+# Read and validate JSON config. Environment values still override config.
+if ! jq -e 'type == "object" and ((.entities // []) | type == "array")' "$CONF_FILE" >/dev/null; then
+    die "Invalid JSON config in ${CONF_FILE} (expected an object with an entities array)"
+fi
+PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
+CONFIG_TOKEN="$(jq -r '.github_token // empty' "$CONF_FILE")"
+mapfile -t ENTITY_LINES < <(jq -r '.entities[]? | [.name // "", .kind // "", .folder // ""] | @tsv' "$CONF_FILE")
 
 # Environment wins over the config file
 if [[ -n "$ENV_PROJECTS_DIR" ]]; then
@@ -168,10 +144,8 @@ TOKEN=""
 TOKEN_SRC="none"
 if [[ -n "$ENV_TOKEN" ]]; then
     TOKEN="$ENV_TOKEN"; TOKEN_SRC="environment (GITHUB_TOKEN or GT)"
-elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
-    TOKEN="$GITHUB_TOKEN"; TOKEN_SRC="config file"
-elif [[ -n "${GT:-}" ]]; then
-    TOKEN="$GT"; TOKEN_SRC="config file (GT)"
+elif [[ -n "$CONFIG_TOKEN" ]]; then
+    TOKEN="$CONFIG_TOKEN"; TOKEN_SRC="config file"
 fi
 
 mask_token() {
@@ -185,10 +159,10 @@ mask_token() {
 # ----------------------------------------------------------------------------
 E_NAME=(); E_KIND=(); E_DIR=(); E_LIST=(); E_OK=()
 
-for line in "${ENTITIES[@]}"; do
-    IFS='|' read -r e_name e_kind e_dir <<< "$line"
+for line in "${ENTITY_LINES[@]}"; do
+    IFS=$'\t' read -r e_name e_kind e_dir <<< "$line"
     [[ -n "${e_name:-}" && -n "${e_kind:-}" && -n "${e_dir:-}" ]] \
-        || die "Bad ENTITIES line in ${CONF_FILE}: '${line}' (expected name|kind|folder)"
+        || die "Bad entity entry in ${CONF_FILE} (expected name, kind, and folder)"
     [[ "$e_kind" == "org" || "$e_kind" == "user" ]] \
         || die "Bad kind '${e_kind}' for '${e_name}' in ${CONF_FILE} (use org or user)"
     if [[ -n "$ONLY_ENTITY" && "$e_name" != "$ONLY_ENTITY" ]]; then
@@ -205,11 +179,12 @@ if [[ ${#E_NAME[@]} -eq 0 ]]; then
     if [[ "$CONF_STATE" == "just created" ]]; then
         info "Hi! First run, so I created a fresh config for you:"
         info "  ${CONF_FILE}"
-        info "It has no entities yet. Open it, add your orgs/users in ENTITIES"
+        info "Keep this file private if you add a GitHub token (permissions are set to 600)."
+        info "It has no entities yet. Open it and add objects to the entities array"
         info "(and your token if you want private repos), then run me again."
         exit 0
     fi
-    die "No entities configured in ${CONF_FILE} (fill the ENTITIES list)"
+    die "No entities configured in ${CONF_FILE} (fill the entities array)"
 fi
 
 # ----------------------------------------------------------------------------
@@ -282,35 +257,17 @@ api_get() {
 
 # Number of items in the JSON array on stdin (raw page size, for pagination)
 json_len() {
-    if command -v jq >/dev/null 2>&1; then
-        jq 'length'
-    else
-        python3 -c 'import json, sys; print(len(json.load(sys.stdin)))'
-    fi
+    jq 'length'
 }
 
-# Read a JSON array on stdin, print "name<TAB>clone_url<TAB>private" per repo.
+# Read a JSON array on stdin, print "name<TAB>clone_url<TAB>private<TAB>owner" per repo.
 # Optional $1: keep only repos whose owner login equals it (case-insensitive).
 parse_repos() {
     local owner="${1:-}"
-    if command -v jq >/dev/null 2>&1; then
-        jq -r --arg owner "$owner" '.[]
-            | select($owner == "" or ((.owner.login // "") | ascii_downcase) == ($owner | ascii_downcase))
-            | [.name, .clone_url, ((.private // false) | tostring)] | @tsv'
-    else
-        python3 -c '
-import json, sys
-owner = sys.argv[1].lower()
-for r in json.load(sys.stdin):
-    name = r.get("name") or ""
-    url = r.get("clone_url") or ""
-    login = ((r.get("owner") or {}).get("login") or "").lower()
-    if owner and login != owner:
-        continue
-    if name and url:
-        print(name + "\t" + url + "\t" + str(bool(r.get("private"))).lower())
-' "$owner"
-    fi
+    jq -r --arg owner "$owner" '.[]
+        | select($owner == "" or ((.owner.login // "") | ascii_downcase) == ($owner | ascii_downcase))
+        | [(.name // ""), (.clone_url // ""), ((.private // false) | tostring), (.owner.login // "")]
+        | select(.[0] != "" and .[1] != "") | @tsv'
 }
 
 explain_api_error() {
@@ -325,7 +282,7 @@ explain_api_error() {
 }
 
 # Walk every page of an API list url. $1 base url, $2 owner filter (or ""),
-# $3 entity name (for error messages). Prints "name<TAB>url<TAB>private" lines.
+# $3 entity name (for error messages). Prints name, URL, privacy, owner columns.
 fetch_paged() {
     local base="$1" owner="$2" entity="$3" page=1 raw chunk out=""
     while :; do
@@ -348,24 +305,60 @@ fetch_paged() {
 
 # Print the repos of an entity, private ones included when the token allows it
 fetch_entity_repos() {
-    local entity="$1" kind="$2" out
+    local entity="$1" kind="$2" owned="" public="" contributed=""
     if [[ "$kind" == "org" ]]; then
         fetch_paged "https://api.github.com/orgs/${entity}/repos?per_page=100&type=all" "" "$entity"
     elif [[ -n "$TOKEN" ]]; then
-        # /user/repos lists the repos of the TOKEN owner, so keep only the ones
-        # owned by the entity we are asked about
-        if ! out="$(fetch_paged "https://api.github.com/user/repos?per_page=100&affiliation=owner" "$entity" "$entity")"; then
+        # Include private repos owned by this user, then add public repos from
+        # their profile (which can also include repositories they contribute to).
+        if ! owned="$(fetch_paged "https://api.github.com/user/repos?per_page=100&affiliation=owner" "$entity" "$entity")"; then
             return 1
         fi
-        if [[ -n "$out" ]]; then
-            printf '%s' "$out"
-            return 0
+        if ! public="$(fetch_paged "https://api.github.com/users/${entity}/repos?per_page=100&type=all" "" "$entity")"; then
+            return 1
         fi
-        warn "The token owns no repo under '${entity}' (token of another account?). Falling back to PUBLIC repos only." >&2
-        fetch_paged "https://api.github.com/users/${entity}/repos?per_page=100&type=all" "" "$entity"
+        if [[ "${TOKEN_LOGIN,,}" == "${entity,,}" ]]; then
+            if ! contributed="$(fetch_paged "https://api.github.com/user/repos?per_page=100&affiliation=collaborator" "" "$entity")"; then
+                warn "Could not list private collaborator repos for '${entity}'; public profile repos are still available." >&2
+                contributed=""
+            fi
+        fi
+        printf '%s\n%s\n%s' "$owned" "$contributed" "$public" | awk -F '\t' 'NF >= 4 && !seen[$1]++'
     else
         fetch_paged "https://api.github.com/users/${entity}/repos?per_page=100&type=all" "" "$entity"
     fi
+}
+
+# Ask before including repos owned by someone else but visible on a user's profile.
+# A non-interactive run and an empty response both default to owned repos only.
+confirm_contributed_repos() {
+    local entity="$1" kind="$2" list="$3" answer="" contributed="" owned="" name url priv repo_owner
+    [[ "$kind" == "user" ]] || { printf '%s' "$list"; return; }
+
+    while IFS=$'\t' read -r name url priv repo_owner; do
+        [[ -n "$name" ]] || continue
+        if [[ "${repo_owner,,}" == "${entity,,}" ]]; then
+            owned+="${name}"$'\t'"${url}"$'\t'"${priv}"$'\t'"${repo_owner}"$'\n'
+        else
+            contributed+="${name}"$'\t'"${url}"$'\t'"${priv}"$'\t'"${repo_owner}"$'\n'
+        fi
+    done <<< "$list"
+
+    [[ -n "$contributed" ]] || { printf '%s' "$owned"; return; }
+    if [[ -t 0 ]]; then
+        info "Repositories on '${entity}' owned by other accounts:" >&2
+        while IFS=$'\t' read -r name url priv repo_owner; do
+            [[ -n "$name" ]] && say "  - ${repo_owner}/${name}" >&2
+        done <<< "$contributed"
+        read -r -p "Include these contributed repositories? [y/N] " answer
+    else
+        warn "Skipping contributed repositories for '${entity}' (no interactive confirmation; default is no)." >&2
+    fi
+
+    case "${answer,,}" in
+        y|yes) printf '%s\n%s' "$owned" "$contributed" | awk -F '\t' 'NF >= 4 && !seen[$1]++' ;;
+        *)     printf '%s' "$owned" ;;
+    esac
 }
 
 # ----------------------------------------------------------------------------
@@ -479,7 +472,7 @@ fi
 
 if [[ -z "$TOKEN" ]]; then
     warn "No token found: private repos will be invisible and GitHub limits you to 60 requests/hour."
-    warn "Fix: GT=\"ghp_xxx\" ${SCRIPT_NAME}   or set GITHUB_TOKEN in ${CONF_FILE}"
+    warn "Fix: GT=\"ghp_xxx\" ${SCRIPT_NAME}   or set github_token in ${CONF_FILE}"
 elif [[ "$TOKEN_SRC" == config* ]]; then
     perms="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || echo "")"
     if [[ -n "$perms" && "$perms" != "600" && "$perms" != "400" ]]; then
@@ -511,6 +504,7 @@ check_token() {
     else
         login="$(printf '%s' "$body" | python3 -c 'import json, sys; print(json.load(sys.stdin).get("login", "?"))')"
     fi
+    TOKEN_LOGIN="$login"
     ok "Token is valid, authenticated as '${login}'"
     if [[ -n "$scopes" ]]; then
         info "Token scopes: ${scopes}"
@@ -521,6 +515,7 @@ check_token() {
         info "Fine-grained token: it needs each org/account selected + 'Contents: Read' and 'Metadata: Read'."
     fi
 }
+TOKEN_LOGIN=""
 check_token
 
 # --- Phase 1: ask GitHub what exists, so we can announce the plan ---
@@ -535,9 +530,10 @@ for i in "${!E_NAME[@]}"; do
     dest_dir="${PROJECTS_DIR}/${E_DIR[$i]}"
     info "Listing repos of ${kind} '${entity}' ..."
     if list="$(fetch_entity_repos "$entity" "$kind")"; then
+        list="$(confirm_contributed_repos "$entity" "$kind" "$list")"
         E_LIST[$i]="$list"
         n_total=0; n_new=0; n_priv=0
-        while IFS=$'\t' read -r name url priv; do
+        while IFS=$'\t' read -r name url priv repo_owner; do
             [[ -n "$name" ]] || continue
             n_total=$((n_total + 1))
             if [[ "$priv" == "true" ]]; then n_priv=$((n_priv + 1)); fi
@@ -587,7 +583,7 @@ for i in "${!E_NAME[@]}"; do
 
     printf '\n'
     info "${BOLD}${kind} '${entity}'${RESET} -> ${dest_dir}"
-    while IFS=$'\t' read -r name url priv; do
+    while IFS=$'\t' read -r name url priv repo_owner; do
         [[ -n "$name" ]] || continue
         idx=$((idx + 1))
         sync_repo "$idx" "$TOTAL" "$name" "$url" "$dest_dir" "$priv"
