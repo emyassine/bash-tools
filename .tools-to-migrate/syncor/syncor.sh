@@ -8,8 +8,8 @@ unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GT TOKEN GIT_CONFIG_COUNT \
 # ----------------------------------------------------------------------------
 # syncor.sh
 #
-# Fetch the repos belonging to your entities (your user + your orgs) and put
-# them in their own folders WITHOUT ever crushing local data.
+# Fetch repos from entities or explicitly configured repo entries without
+# ever crushing local data.
 #
 # Config  : optional ./syncor.json (in the current working directory)
 # Token   : hidden JSON key `syncor_access_6d3f` or a silent interactive prompt
@@ -56,7 +56,7 @@ Usage: ${SCRIPT_NAME} [options]
 
 Options:
   -n, --dry-run        Show plan and refresh reports; leave repositories untouched
-  -o, --only NAME      Only process the entity NAME (ex: my-org)
+  -o, --only NAME      Only process entity NAME or repo owner/name
   -d, --projects-dir DIR  Where repos go (default: current directory)
   -i, --interactive   Ignore syncor.json and configure this run interactively
   -y, --yes           Accept syncor.json and start without confirmation prompts
@@ -173,7 +173,7 @@ save_interactive_config() {
     TEMP_CONFIG_WRITE="$(mktemp "${CONF_FILE}.XXXXXX")"
     jq -n --arg projects_dir "$CONFIG_PROJECTS_DIR" --argjson entities "$entities_json" \
         --rawfile token "$TEMP_TOKEN_FILE" \
-        '{projects_dir:$projects_dir, syncor_access_6d3f:$token, entities:$entities}' > "$TEMP_CONFIG_WRITE"
+        '{projects_dir:$projects_dir, syncor_access_6d3f:$token, entities:$entities, repos:[]}' > "$TEMP_CONFIG_WRITE"
     chmod 600 "$TEMP_CONFIG_WRITE"
     mv -f -- "$TEMP_CONFIG_WRITE" "$CONF_FILE"
     TEMP_CONFIG_WRITE=""
@@ -203,14 +203,15 @@ TOKEN=""
 export -n CONFIG_TOKEN TOKEN
 TOKEN_SRC="none"
 ENTITY_LINES=()
+REPO_LINES=()
 
 if [[ -f "$CONF_FILE" && "$INTERACTIVE" == 0 ]]; then
     if [[ ! -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
         die "Found ${CONF_FILE}. Run in a terminal to review and confirm it, or pass --yes explicitly."
     fi
     USE_CONFIG=1
-    if ! jq -e 'type == "object" and ((.entities // []) | type == "array")' "$CONF_FILE" >/dev/null; then
-        die "Invalid JSON config in ${CONF_FILE} (expected an object with an entities array)"
+    if ! jq -e 'type == "object" and ((.entities // []) | type == "array") and ((.repos // []) | type == "array")' "$CONF_FILE" >/dev/null; then
+        die "Invalid JSON config in ${CONF_FILE} (expected entities and repos arrays)"
     fi
     CONFIG_PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
     CONFIG_TOKEN="$(jq -r '.syncor_access_6d3f // empty' "$CONF_FILE")"
@@ -223,17 +224,19 @@ if [[ -f "$CONF_FILE" && "$INTERACTIVE" == 0 ]]; then
         fi
     fi
     mapfile -t ENTITY_LINES < <(jq -r '.entities[]? | [.name // "", .kind // "", .folder // ""] | @tsv' "$CONF_FILE")
+    mapfile -t REPO_LINES < <(jq -r '.repos[]? | [.owner // "", .name // "", (.folder // .name // ""), .branch // "", ((.depth // 0) | tostring), .filter // "", ((.private // false) | tostring)] | @tsv' "$CONF_FILE")
     CONF_STATE="syncor.json; awaiting confirmation"
 elif [[ "$INTERACTIVE" == 0 && ! -t 0 ]]; then
     die "No ${CONF_FILE} found. Run with --interactive in a terminal or create the config first."
 fi
 
-if [[ "$USE_CONFIG" == 1 && ${#ENTITY_LINES[@]} -eq 0 && -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
-    if ask_yes_no "No entities are set in ${CONF_FILE}. Configure this run interactively instead?"; then
+if [[ "$USE_CONFIG" == 1 && ${#ENTITY_LINES[@]} -eq 0 && ${#REPO_LINES[@]} -eq 0 && -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
+    if ask_yes_no "No entities or repos are set in ${CONF_FILE}. Configure this run interactively instead?"; then
         USE_CONFIG=0
         CONFIG_PROJECTS_DIR=""
         CONFIG_TOKEN=""
         ENTITY_LINES=()
+        REPO_LINES=()
         CONF_STATE="interactive; syncor.json ignored"
     fi
 fi
@@ -320,11 +323,32 @@ for line in "${ENTITY_LINES[@]}"; do
     E_LIST+=(""); E_OK+=(1)
 done
 
-if [[ ${#E_NAME[@]} -eq 0 ]]; then
-    if [[ -n "$ONLY_ENTITY" ]]; then
-        die "Entity '${ONLY_ENTITY}' not found in selected setup (${CONF_STATE})"
+P_OWNER=(); P_NAME=(); P_DIR=(); P_BRANCH=(); P_DEPTH=(); P_FILTER=(); P_PRIVATE=()
+for line in "${REPO_LINES[@]}"; do
+    IFS=$'\t' read -r p_owner p_name p_dir p_branch p_depth p_filter p_private <<< "$line"
+    [[ -n "${p_owner:-}" && -n "${p_name:-}" ]] \
+        || die "Bad repo entry in ${CONF_STATE} (expected owner and name)"
+    [[ -n "${p_dir:-}" ]] || p_dir="$p_name"
+    [[ -n "${p_depth:-}" ]] || p_depth=0
+    [[ "$p_depth" =~ ^[0-9]+$ ]] || die "Bad depth '${p_depth}' for ${p_owner}/${p_name} (use a non-negative integer)"
+    [[ -n "${p_private:-}" ]] || p_private=false
+    [[ "$p_private" == true || "$p_private" == false ]] \
+        || die "Bad private value for ${p_owner}/${p_name} (use true or false)"
+    if [[ -n "$p_branch" ]] && ! git check-ref-format --branch "$p_branch" >/dev/null 2>&1; then
+        die "Invalid branch '${p_branch}' for ${p_owner}/${p_name}"
     fi
-    warn "No entities in the selected setup (${CONF_STATE}). No sync or reports were produced.
+    if [[ -n "$ONLY_ENTITY" && "$ONLY_ENTITY" != "${p_owner}/${p_name}" && "$ONLY_ENTITY" != "$p_dir" ]]; then
+        continue
+    fi
+    P_OWNER+=("$p_owner"); P_NAME+=("$p_name"); P_DIR+=("$p_dir")
+    P_BRANCH+=("$p_branch"); P_DEPTH+=("$p_depth"); P_FILTER+=("$p_filter"); P_PRIVATE+=("$p_private")
+done
+
+if [[ ${#E_NAME[@]} -eq 0 && ${#P_NAME[@]} -eq 0 ]]; then
+    if [[ -n "$ONLY_ENTITY" ]]; then
+        die "Entity or repo '${ONLY_ENTITY}' not found in selected setup (${CONF_STATE})"
+    fi
+    warn "No entities or specific repos in the selected setup (${CONF_STATE}). No sync or reports were produced.
 Use --interactive to configure this run without syncor.json."
     exit 0
 fi
@@ -333,9 +357,13 @@ step "Confirm setup"
 say "Configuration : ${CONF_STATE}"
 say "Projects root : ${PROJECTS_DIR}"
 say "Token         : $([[ -n "$TOKEN" ]] && printf configured || printf none) (value is never shown)"
-say "Entities      :"
+say "Entities      : ${#E_NAME[@]}"
 for i in "${!E_NAME[@]}"; do
     say "  - ${E_NAME[$i]} (${E_KIND[$i]}) -> ${PROJECTS_DIR}/${E_DIR[$i]}"
+done
+say "Specific repos: ${#P_NAME[@]}"
+for i in "${!P_NAME[@]}"; do
+    say "  - ${P_OWNER[$i]}/${P_NAME[$i]} branch=${P_BRANCH[$i]:-default} depth=${P_DEPTH[$i]} filter=${P_FILTER[$i]:-none} -> ${PROJECTS_DIR}/${P_DIR[$i]}"
 done
 if [[ "$AUTO_CONFIRM" == 0 ]]; then
     if ! ask_yes_no "Start Syncor with this setup?"; then
@@ -580,30 +608,35 @@ confirm_contributed_repos() {
 # ----------------------------------------------------------------------------
 sync_repo() {
     local idx="$1" total="$2" name="$3" url="$4" dest_dir="$5" priv="${6:-false}"
+    local requested_branch="${7:-}" clone_depth="${8:-0}" blob_filter="${9:-}" display_name="${10:-$name}"
     local target="${dest_dir}/${name}"
     local tag="[${idx}/${total}]"
+    local -a clone_opts=()
     if [[ "$priv" == "true" ]]; then tag="${tag} (private)"; fi
+    if [[ -n "$requested_branch" ]]; then clone_opts+=(-b "$requested_branch" --single-branch); fi
+    if [[ "$clone_depth" =~ ^[0-9]+$ && "$clone_depth" -gt 0 ]]; then clone_opts+=(--depth "$clone_depth"); fi
+    if [[ -n "$blob_filter" ]]; then clone_opts+=("--filter=$blob_filter"); fi
 
     mkdir -p "$dest_dir"
 
     # --- Missing locally: clone into a temp dir, then move into place ---
     if [[ ! -e "$target" ]]; then
-        local tmp="${dest_dir}/.${name}.partial"
+        local tmp
         local progress="--quiet"
         if [[ -t 2 ]]; then progress="--progress"; fi
 
-        rm -rf -- "$tmp"
+        tmp="$(mktemp -d "${dest_dir}/.${name}.partial.XXXXXX")"
         CURRENT_PARTIAL="$tmp"
-        info "${tag} ${name}: not here yet, cloning (big repos take a while, Ctrl-C is safe)"
-        if git_with_auth clone "$progress" "$url" "$tmp" </dev/null; then
+        info "${tag} ${display_name}: not here yet, cloning (big repos take a while, Ctrl-C is safe)"
+        if git_with_auth clone "${clone_opts[@]}" "$progress" "$url" "$tmp" </dev/null; then
             mv -- "$tmp" "$target"
             CURRENT_PARTIAL=""
-            ok "${tag} ${name}: cloned into ${target}"
+            ok "${tag} ${display_name}: cloned into ${target}"
             C_CLONED=$((C_CLONED + 1))
         else
             rm -rf -- "$tmp"
             CURRENT_PARTIAL=""
-            warn "${tag} ${name}: clone failed (network? permissions?), moving on"
+            warn "${tag} ${display_name}: clone failed (network? permissions?), moving on"
             record_failure "$target" "clone failed (network or permissions)"
             C_FAILED=$((C_FAILED + 1))
         fi
@@ -611,43 +644,63 @@ sync_repo() {
     fi
 
     # --- Something with that name exists but is not a git repo ---
-    if [[ ! -d "${target}/.git" ]]; then
-        warn "${tag} ${name}: ${target} exists and is NOT a git repo, leaving it alone"
+    if ! git -C "$target" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        warn "${tag} ${display_name}: ${target} exists and is NOT a git repo, leaving it alone"
         record_skip "$target" "path exists but is not a Git working tree"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
 
     # --- Local edits or untracked files: do not touch ---
-    local dirty dirty_status
-    dirty_status="$(git -C "$target" status --short --untracked-files=normal </dev/null)"
-    dirty="$(printf '%s\n' "$dirty_status" | awk 'NF { count++ } END { print count+0 }')"
-    if [[ "$dirty" -gt 0 ]]; then
-        warn "${tag} ${name}: ${dirty} local change(s) or untracked file(s), skipped (no overwrite)"
-        record_skip "$target" "protected because it has ${dirty} local change(s)" "$dirty_status"
-        C_SKIPPED=$((C_SKIPPED + 1))
-        return 0
+    local dirty dirty_status ignored_status dirty_count ignored_count
+    dirty_status="$(git -C "$target" status --short --untracked-files=all </dev/null)"
+    ignored_status="$(git -C "$target" clean -ndX </dev/null | sed 's/^Would remove /!! /')"
+    dirty_count="$(printf '%s\n' "$dirty_status" | awk 'NF { count++ } END { print count+0 }')"
+    ignored_count="$(printf '%s\n' "$ignored_status" | awk 'NF { count++ } END { print count+0 }')"
+    if [[ -n "$ignored_status" ]]; then
+        dirty_status+=$'\n'"Ignored local files:"$'\n'"$ignored_status"
     fi
-
-    info "${tag} ${name}: already here, checking for news"
-    if ! git_with_auth -C "$target" fetch --all --prune --quiet </dev/null; then
-        warn "${tag} ${name}: fetch failed, moving on"
-        record_failure "$target" "fetch failed"
-        C_FAILED=$((C_FAILED + 1))
+    dirty=$((dirty_count + ignored_count))
+    if [[ "$dirty" -gt 0 ]]; then
+        warn "${tag} ${display_name}: ${dirty} local or ignored file(s), skipped (no overwrite)"
+        record_skip "$target" "protected because it has ${dirty} local or ignored file(s)" "$dirty_status"
+        C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
 
     local branch
     branch="$(git -C "$target" symbolic-ref --short HEAD 2>/dev/null || true)"
     if [[ -z "$branch" ]]; then
-        warn "${tag} ${name}: detached HEAD, not touching it"
+        warn "${tag} ${display_name}: detached HEAD, not touching it"
         record_skip "$target" "detached HEAD"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
+    if [[ -n "$requested_branch" && "$branch" != "$requested_branch" ]]; then
+        warn "${tag} ${display_name}: current branch is '${branch}', expected '${requested_branch}', leaving it alone"
+        record_skip "$target" "current branch '${branch}' does not match configured '${requested_branch}'"
+        C_SKIPPED=$((C_SKIPPED + 1))
+        return 0
+    fi
+
+    info "${tag} ${display_name}: already here, checking for news"
+    if [[ -n "$requested_branch" ]]; then
+        if ! git_with_auth -C "$target" fetch --prune --quiet origin \
+                "refs/heads/${requested_branch}:refs/remotes/origin/${requested_branch}" </dev/null; then
+            warn "${tag} ${display_name}: fetch failed, moving on"
+            record_failure "$target" "fetch failed for branch ${requested_branch}"
+            C_FAILED=$((C_FAILED + 1))
+            return 0
+        fi
+    elif ! git_with_auth -C "$target" fetch --all --prune --quiet </dev/null; then
+        warn "${tag} ${display_name}: fetch failed, moving on"
+        record_failure "$target" "fetch failed"
+        C_FAILED=$((C_FAILED + 1))
+        return 0
+    fi
 
     if ! git -C "$target" rev-parse --verify --quiet "origin/${branch}" >/dev/null 2>&1; then
-        warn "${tag} ${name}: branch '${branch}' has no origin counterpart, skipped"
+        warn "${tag} ${display_name}: branch '${branch}' has no origin counterpart, skipped"
         record_skip "$target" "branch '${branch}' has no origin counterpart"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
@@ -657,22 +710,22 @@ sync_repo() {
     read -r behind ahead < <(git -C "$target" rev-list --left-right --count "origin/${branch}...HEAD" </dev/null)
 
     if [[ "$behind" -eq 0 && "$ahead" -eq 0 ]]; then
-        ok "${tag} ${name}: up to date (${branch})"
+        ok "${tag} ${display_name}: up to date (${branch})"
         C_UPTODATE=$((C_UPTODATE + 1))
     elif [[ "$behind" -gt 0 && "$ahead" -eq 0 ]]; then
         if git -C "$target" merge --ff-only --quiet "origin/${branch}" </dev/null; then
-            ok "${tag} ${name}: fast-forwarded ${behind} commit(s) (${branch})"
+            ok "${tag} ${display_name}: fast-forwarded ${behind} commit(s) (${branch})"
             C_UPDATED=$((C_UPDATED + 1))
         else
-            warn "${tag} ${name}: fast-forward failed, manual action needed"
+            warn "${tag} ${display_name}: fast-forward failed, manual action needed"
             record_failure "$target" "fast-forward failed"
             C_FAILED=$((C_FAILED + 1))
         fi
     elif [[ "$behind" -eq 0 ]]; then
-        ok "${tag} ${name}: up to date, you are ${ahead} commit(s) ahead (${branch}), unpushed work kept"
+        ok "${tag} ${display_name}: up to date, you are ${ahead} commit(s) ahead (${branch}), unpushed work kept"
         C_UPTODATE=$((C_UPTODATE + 1))
     else
-        warn "${tag} ${name}: diverged (${ahead} ahead, ${behind} behind on ${branch}), manual action needed"
+        warn "${tag} ${display_name}: diverged (${ahead} ahead, ${behind} behind on ${branch}), manual action needed"
         record_skip "$target" "diverged (${ahead} ahead, ${behind} behind on ${branch})"
         C_SKIPPED=$((C_SKIPPED + 1))
     fi
@@ -807,6 +860,12 @@ refresh_base_report() {
                 "${E_NAME[$i]}" "${E_KIND[$i]}" "$PROJECTS_DIR" "${E_DIR[$i]}" \
                 "$PROJECTS_DIR" "${E_DIR[$i]}"
         done
+        printf '\nSPECIFIC REPOSITORIES\n---------------------\n'
+        for i in "${!P_NAME[@]}"; do
+            printf -- '- %s/%s -> %s/%s\n  Branch: %s\n  Depth: %s\n  Filter: %s\n' \
+                "${P_OWNER[$i]}" "${P_NAME[$i]}" "$PROJECTS_DIR" "${P_DIR[$i]}" \
+                "${P_BRANCH[$i]:-remote default}" "${P_DEPTH[$i]}" "${P_FILTER[$i]:-none}"
+        done
 
         printf '\nRUN SUMMARY\n-----------\n'
         printf 'GitHub repositories found: %s\nPlanned clones: %s\nPlanned checks/updates: %s\nPrivate repositories listed: %s\n' \
@@ -851,7 +910,7 @@ info "Script       : ${SCRIPT_PATH}"
 info "Config file  : ${CONF_FILE} (${CONF_STATE})"
 info "Projects dir : ${PROJECTS_DIR}"
 info "Token        : $([[ -n "$TOKEN" ]] && printf configured || printf none) from ${TOKEN_SRC} (value hidden)"
-info "Entities     : ${#E_NAME[@]} to process"
+info "Entities     : ${#E_NAME[@]} to process; specific repos: ${#P_NAME[@]}"
 if [[ "$DRY_RUN" == 1 ]]; then
     info "Mode         : DRY RUN (repositories stay untouched; context reports are refreshed)"
 fi
@@ -937,6 +996,21 @@ or is not authorized for this org (SAML SSO: GitHub > Settings > Tokens > Config
     fi
 done
 
+for i in "${!P_NAME[@]}"; do
+    specific_target="${PROJECTS_DIR}/${P_DIR[$i]}"
+    TOTAL=$((TOTAL + 1))
+    if [[ "${P_PRIVATE[$i]}" == true ]]; then
+        PLAN_PRIV=$((PLAN_PRIV + 1))
+    fi
+    if [[ -e "$specific_target" ]]; then
+        PLAN_HERE=$((PLAN_HERE + 1))
+        ok "${P_OWNER[$i]}/${P_NAME[$i]}: already local at ${specific_target}"
+    else
+        PLAN_NEW=$((PLAN_NEW + 1))
+        info "${P_OWNER[$i]}/${P_NAME[$i]}: will clone branch ${P_BRANCH[$i]:-default} into ${specific_target}"
+    fi
+done
+
 step "The plan"
 say "  Repos found on GitHub : ${TOTAL} (${PLAN_PRIV} private)"
 say "  To clone (new)        : ${PLAN_NEW}"
@@ -974,6 +1048,14 @@ for i in "${!E_NAME[@]}"; do
         idx=$((idx + 1))
         sync_repo "$idx" "$TOTAL" "$name" "$url" "$dest_dir" "$priv"
     done <<< "${E_LIST[$i]}"
+done
+
+for i in "${!P_NAME[@]}"; do
+    idx=$((idx + 1))
+    specific_url="https://github.com/${P_OWNER[$i]}/${P_NAME[$i]}.git"
+    sync_repo "$idx" "$TOTAL" "${P_DIR[$i]}" "$specific_url" "$PROJECTS_DIR" \
+        "${P_PRIVATE[$i]}" "${P_BRANCH[$i]}" "${P_DEPTH[$i]}" "${P_FILTER[$i]}" \
+        "${P_OWNER[$i]}/${P_NAME[$i]}"
 done
 
 refresh_reports "completed"
