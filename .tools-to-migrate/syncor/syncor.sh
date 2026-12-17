@@ -651,23 +651,6 @@ sync_repo() {
         return 0
     fi
 
-    # --- Local edits or untracked files: do not touch ---
-    local dirty dirty_status ignored_status dirty_count ignored_count
-    dirty_status="$(git -C "$target" status --short --untracked-files=all </dev/null)"
-    ignored_status="$(git -C "$target" clean -ndX </dev/null | sed 's/^Would remove /!! /')"
-    dirty_count="$(printf '%s\n' "$dirty_status" | awk 'NF { count++ } END { print count+0 }')"
-    ignored_count="$(printf '%s\n' "$ignored_status" | awk 'NF { count++ } END { print count+0 }')"
-    if [[ -n "$ignored_status" ]]; then
-        dirty_status+=$'\n'"Ignored local files:"$'\n'"$ignored_status"
-    fi
-    dirty=$((dirty_count + ignored_count))
-    if [[ "$dirty" -gt 0 ]]; then
-        warn "${tag} ${display_name}: ${dirty} local or ignored file(s), skipped (no overwrite)"
-        record_skip "$target" "protected because it has ${dirty} local or ignored file(s)" "$dirty_status"
-        C_SKIPPED=$((C_SKIPPED + 1))
-        return 0
-    fi
-
     local branch
     branch="$(git -C "$target" symbolic-ref --short HEAD 2>/dev/null || true)"
     if [[ -z "$branch" ]]; then
@@ -717,9 +700,15 @@ sync_repo() {
             ok "${tag} ${display_name}: fast-forwarded ${behind} commit(s) (${branch})"
             C_UPDATED=$((C_UPDATED + 1))
         else
-            warn "${tag} ${display_name}: fast-forward failed, manual action needed"
-            record_failure "$target" "fast-forward failed"
-            C_FAILED=$((C_FAILED + 1))
+            local blocked_status ignored_status
+            blocked_status="$(git -C "$target" status --short --untracked-files=all </dev/null)"
+            ignored_status="$(git -C "$target" clean -ndX </dev/null | sed 's/^Would remove /!! /')"
+            if [[ -n "$ignored_status" ]]; then
+                blocked_status+=$'\n'"Ignored local files:"$'\n'"$ignored_status"
+            fi
+            warn "${tag} ${display_name}: fast-forward refused by Git; local files were kept"
+            record_skip "$target" "Git refused the fast-forward to protect local files; no force or overwrite was used" "$blocked_status"
+            C_SKIPPED=$((C_SKIPPED + 1))
         fi
     elif [[ "$behind" -eq 0 ]]; then
         ok "${tag} ${display_name}: up to date, you are ${ahead} commit(s) ahead (${branch}), unpushed work kept"
@@ -800,7 +789,7 @@ refresh_reports() {
             printf 'Token configured: %s (source: %s; value omitted)\n' "$([[ -n "$TOKEN" ]] && printf yes || printf no)" "$TOKEN_SRC"
             printf 'Repositories root: %s\nEntity destination: %s\n' "$PROJECTS_DIR" "$dest_dir"
             printf 'Only-entity filter: %s\nDry-run: %s\n\n' "${ONLY_ENTITY:-none}" "$DRY_RUN"
-            printf 'Sync policy: never overwrite local data; update clean repositories by fast-forward only.\n\n'
+            printf 'Sync policy: never force; fast-forward when Git can preserve local files, otherwise stop safely.\n\n'
             printf 'ENTITY\n------\nName: %s\nKind: %s\n' "$entity" "$kind"
             if [[ "${E_OK[$i]}" == 1 ]]; then
                 printf 'GitHub listing: succeeded\n'
@@ -1015,7 +1004,7 @@ step "The plan"
 say "  Repos found on GitHub : ${TOTAL} (${PLAN_PRIV} private)"
 say "  To clone (new)        : ${PLAN_NEW}"
 say "  To check / update     : ${PLAN_HERE}"
-say "  Rules                 : never overwrite, never force, only fast-forward clean repos"
+say "  Rules                 : never overwrite, never force, fast-forward when Git can preserve local files"
 
 if [[ "$DRY_RUN" == 1 ]]; then
     refresh_reports "dry run; repository contents unchanged"
