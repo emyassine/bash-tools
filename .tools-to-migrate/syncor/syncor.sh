@@ -63,6 +63,7 @@ Options:
 
 Config file : optional ${CONF_FILE}; existing settings are shown before confirmation
 Reports     : <entity destination>/syncor.report.txt (refreshed every run)
+Base report : <projects root>/syncor.base-report.txt (run summary and incomplete repos)
 Projects dir: --projects-dir > env PROJECTS_DIR > config > current directory
 Token       : syncor.json key `syncor_access_6d3f` or a hidden prompt
 No config   : interactive setup; settings are not saved unless you choose to save
@@ -384,11 +385,23 @@ export GIT_HTTP_LOW_SPEED_TIME=60
 # Counters, interrupt handling, summary
 # ----------------------------------------------------------------------------
 C_CLONED=0; C_UPDATED=0; C_UPTODATE=0; C_SKIPPED=0; C_FAILED=0
+SKIP_PATHS=(); SKIP_REASONS=(); SKIP_DETAILS=(); FAILURE_DETAILS=()
+TOTAL=0; PLAN_NEW=0; PLAN_HERE=0; PLAN_PRIV=0
 CURRENT_PARTIAL=""
 START_TS=$SECONDS
 
+record_skip() {
+    SKIP_PATHS+=("$1")
+    SKIP_REASONS+=("$2")
+    SKIP_DETAILS+=("${3:-}")
+}
+
+record_failure() {
+    FAILURE_DETAILS+=("$1 — $2")
+}
+
 print_summary() {
-    local elapsed=$((SECONDS - START_TS))
+    local elapsed=$((SECONDS - START_TS)) i failure detail_line
     step "Summary"
     say "  Cloned (new)        : ${C_CLONED}"
     say "  Fast-forwarded      : ${C_UPDATED}"
@@ -396,6 +409,19 @@ print_summary() {
     say "  Skipped (protected) : ${C_SKIPPED}"
     say "  Failed              : ${C_FAILED}"
     say "  Time                : ${elapsed}s"
+    if [[ ${#SKIP_PATHS[@]} -gt 0 ]]; then
+        say "  Incomplete repos (not synced):"
+        for i in "${!SKIP_PATHS[@]}"; do
+            say "    - ${SKIP_PATHS[$i]} — ${SKIP_REASONS[$i]}"
+            if [[ -n "${SKIP_DETAILS[$i]}" ]]; then
+                while IFS= read -r detail_line; do say "        ${detail_line}"; done <<< "${SKIP_DETAILS[$i]}"
+            fi
+        done
+    fi
+    if [[ ${#FAILURE_DETAILS[@]} -gt 0 ]]; then
+        say "  Failed items:"
+        for failure in "${FAILURE_DETAILS[@]}"; do say "    - ${failure}"; done
+    fi
 }
 
 on_interrupt() {
@@ -408,6 +434,9 @@ on_interrupt() {
     fi
     if declare -F refresh_reports >/dev/null; then
         refresh_reports "interrupted"
+    fi
+    if declare -F refresh_base_report >/dev/null; then
+        refresh_base_report "interrupted"
     fi
     print_summary
     exit 130
@@ -571,6 +600,7 @@ sync_repo() {
             rm -rf -- "$tmp"
             CURRENT_PARTIAL=""
             warn "${tag} ${name}: clone failed (network? permissions?), moving on"
+            record_failure "$target" "clone failed (network or permissions)"
             C_FAILED=$((C_FAILED + 1))
         fi
         return 0
@@ -579,15 +609,18 @@ sync_repo() {
     # --- Something with that name exists but is not a git repo ---
     if [[ ! -d "${target}/.git" ]]; then
         warn "${tag} ${name}: ${target} exists and is NOT a git repo, leaving it alone"
+        record_skip "$target" "path exists but is not a Git working tree"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
 
     # --- Local edits or untracked files: do not touch ---
-    local dirty
-    dirty="$(git -C "$target" status --porcelain </dev/null | wc -l)"
+    local dirty dirty_status
+    dirty_status="$(git -C "$target" status --short --untracked-files=normal </dev/null)"
+    dirty="$(printf '%s\n' "$dirty_status" | awk 'NF { count++ } END { print count+0 }')"
     if [[ "$dirty" -gt 0 ]]; then
         warn "${tag} ${name}: ${dirty} local change(s) or untracked file(s), skipped (no overwrite)"
+        record_skip "$target" "protected because it has ${dirty} local change(s)" "$dirty_status"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
@@ -595,6 +628,7 @@ sync_repo() {
     info "${tag} ${name}: already here, checking for news"
     if ! git_with_auth -C "$target" fetch --all --prune --quiet </dev/null; then
         warn "${tag} ${name}: fetch failed, moving on"
+        record_failure "$target" "fetch failed"
         C_FAILED=$((C_FAILED + 1))
         return 0
     fi
@@ -603,12 +637,14 @@ sync_repo() {
     branch="$(git -C "$target" symbolic-ref --short HEAD 2>/dev/null || true)"
     if [[ -z "$branch" ]]; then
         warn "${tag} ${name}: detached HEAD, not touching it"
+        record_skip "$target" "detached HEAD"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
 
     if ! git -C "$target" rev-parse --verify --quiet "origin/${branch}" >/dev/null 2>&1; then
         warn "${tag} ${name}: branch '${branch}' has no origin counterpart, skipped"
+        record_skip "$target" "branch '${branch}' has no origin counterpart"
         C_SKIPPED=$((C_SKIPPED + 1))
         return 0
     fi
@@ -625,6 +661,7 @@ sync_repo() {
             C_UPDATED=$((C_UPDATED + 1))
         else
             warn "${tag} ${name}: fast-forward failed, manual action needed"
+            record_failure "$target" "fast-forward failed"
             C_FAILED=$((C_FAILED + 1))
         fi
     elif [[ "$behind" -eq 0 ]]; then
@@ -632,6 +669,7 @@ sync_repo() {
         C_UPTODATE=$((C_UPTODATE + 1))
     else
         warn "${tag} ${name}: diverged (${ahead} ahead, ${behind} behind on ${branch}), manual action needed"
+        record_skip "$target" "diverged (${ahead} ahead, ${behind} behind on ${branch})"
         C_SKIPPED=$((C_SKIPPED + 1))
     fi
 }
@@ -741,6 +779,60 @@ refresh_reports() {
         info "Refreshed context report: ${report_file}"
     done
 }
+
+refresh_base_report() {
+    local run_state="$1" report_file report_tmp i detail_line
+    mkdir -p "$PROJECTS_DIR"
+    report_file="${PROJECTS_DIR}/syncor.base-report.txt"
+    report_tmp="$(mktemp "${PROJECTS_DIR}/.syncor-base-report.XXXXXX")"
+    {
+        printf 'SYNCOR BASE REPORT\n==================\n'
+        printf 'Generated: %s\nRun state: %s\n' "$(date -Is)" "$run_state"
+        printf 'Syncor script: %s\nInvocation: %s' "$SCRIPT_PATH" "$0"
+        printf ' %q' "${ORIGINAL_ARGS[@]}"
+        printf '\nWorking directory: %s\nConfig: %s (%s)\n' "$PWD" "$CONF_FILE" "$CONF_STATE"
+        printf 'Projects root: %s\nOnly-entity filter: %s\nDry-run: %s\n' \
+            "$PROJECTS_DIR" "${ONLY_ENTITY:-none}" "$DRY_RUN"
+        printf 'Token configured: %s (source: %s; value omitted)\n\n' \
+            "$([[ -n "$TOKEN" ]] && printf yes || printf no)" "$TOKEN_SRC"
+
+        printf 'ENTITIES\n--------\n'
+        for i in "${!E_NAME[@]}"; do
+            printf -- '- %s (%s) -> %s/%s\n  Entity report: %s/%s/syncor.report.txt\n' \
+                "${E_NAME[$i]}" "${E_KIND[$i]}" "$PROJECTS_DIR" "${E_DIR[$i]}" \
+                "$PROJECTS_DIR" "${E_DIR[$i]}"
+        done
+
+        printf '\nRUN SUMMARY\n-----------\n'
+        printf 'GitHub repositories found: %s\nPlanned clones: %s\nPlanned checks/updates: %s\nPrivate repositories listed: %s\n' \
+            "$TOTAL" "$PLAN_NEW" "$PLAN_HERE" "$PLAN_PRIV"
+        printf 'Cloned: %s\nUpdated: %s\nAlready up to date: %s\nSkipped: %s\nFailed: %s\n' \
+            "$C_CLONED" "$C_UPDATED" "$C_UPTODATE" "$C_SKIPPED" "$C_FAILED"
+
+        printf '\nREPOSITORIES NOT FULLY SYNCED\n----------------------------\n'
+        if [[ ${#SKIP_PATHS[@]} -eq 0 ]]; then
+            printf 'None recorded.\n'
+        else
+            for i in "${!SKIP_PATHS[@]}"; do
+                printf '\n- %s\n  Reason: %s\n' "${SKIP_PATHS[$i]}" "${SKIP_REASONS[$i]}"
+                if [[ -n "${SKIP_DETAILS[$i]}" ]]; then
+                    printf '  Local Git status:\n'
+                    while IFS= read -r detail_line; do printf '    %s\n' "$detail_line"; done <<< "${SKIP_DETAILS[$i]}"
+                fi
+            done
+        fi
+
+        printf '\nFAILED ITEMS\n------------\n'
+        if [[ ${#FAILURE_DETAILS[@]} -eq 0 ]]; then
+            printf 'None recorded.\n'
+        else
+            for detail_line in "${FAILURE_DETAILS[@]}"; do printf -- '- %s\n' "$detail_line"; done
+        fi
+    } > "$report_tmp"
+    chmod 600 "$report_tmp"
+    mv -f -- "$report_tmp" "$report_file"
+    info "Refreshed base report: ${report_file}"
+}
 trap on_interrupt INT TERM
 
 # ============================================================================
@@ -834,6 +926,7 @@ or is not authorized for this org (SAML SSO: GitHub > Settings > Tokens > Config
     else
         E_OK[$i]=0
         C_FAILED=$((C_FAILED + 1))
+        record_failure "$entity" "could not list GitHub repositories"
         warn "${entity}: could not list repos, this entity will be skipped"
     fi
 done
@@ -846,6 +939,7 @@ say "  Rules                 : never overwrite, never force, only fast-forward c
 
 if [[ "$DRY_RUN" == 1 ]]; then
     refresh_reports "dry run; repository contents unchanged"
+    refresh_base_report "dry run; repository contents unchanged"
     printf '\n'
     ok "Dry run finished. Repository contents are unchanged; reports were refreshed."
     exit 0
@@ -853,6 +947,7 @@ fi
 
 if [[ "$TOTAL" -eq 0 ]]; then
     refresh_reports "completed; no repositories found in GitHub listing"
+    refresh_base_report "completed; no repositories found in GitHub listing"
     warn "Nothing to do."
     print_summary
     exit 0
@@ -876,6 +971,7 @@ for i in "${!E_NAME[@]}"; do
 done
 
 refresh_reports "completed"
+refresh_base_report "completed"
 print_summary
 
 printf '\n'
