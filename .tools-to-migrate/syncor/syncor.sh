@@ -35,11 +35,13 @@ TEMP_TOKEN_FILE=""
 TEMP_CONFIG_WRITE=""
 AUTH_GIT_CONFIG=""
 AUTH_CURL_CONFIG=""
+REPORT_TMP=""
+BASE_REPORT_TMP=""
 
 cleanup_syncor_files() {
     local temp_path
-    for temp_path in "$TEMP_TOKEN_FILE" "$TEMP_CONFIG_WRITE" "$AUTH_GIT_CONFIG" "$AUTH_CURL_CONFIG"; do
-        [[ -z "$temp_path" ]] || rm -f -- "$temp_path"
+    for temp_path in "$TEMP_TOKEN_FILE" "$TEMP_CONFIG_WRITE" "$AUTH_GIT_CONFIG" "$AUTH_CURL_CONFIG" "$REPORT_TMP" "$BASE_REPORT_TMP"; do
+        [[ -z "$temp_path" ]] || rm -f -- "$temp_path" || true
     done
 }
 trap cleanup_syncor_files EXIT
@@ -425,8 +427,10 @@ print_summary() {
 }
 
 on_interrupt() {
+    trap '' INT TERM
     printf '\n'
     warn "Interrupted (Ctrl-C). No worries, nothing local was overwritten."
+    cleanup_syncor_files
     if [[ -n "$CURRENT_PARTIAL" && -d "$CURRENT_PARTIAL" ]]; then
         rm -rf -- "$CURRENT_PARTIAL"
         warn "Removed the half-downloaded clone: ${CURRENT_PARTIAL}"
@@ -715,7 +719,7 @@ report_repo() {
 }
 
 refresh_reports() {
-    local run_state="$1" i entity kind dest_dir report_file report_tmp
+    local run_state="$1" i entity kind dest_dir report_file
     local repo_name repo_url repo_private repo_owner repo_path tool tool_path repo_count
     local -A seen_repos=()
     for i in "${!E_NAME[@]}"; do
@@ -724,7 +728,7 @@ refresh_reports() {
         dest_dir="${PROJECTS_DIR}/${E_DIR[$i]}"
         mkdir -p "$dest_dir"
         report_file="${dest_dir}/syncor.report.txt"
-        report_tmp="$(mktemp "${dest_dir}/.syncor-report.XXXXXX")"
+        REPORT_TMP="$(mktemp "${dest_dir}/.syncor-report.XXXXXX")"
         {
             printf 'SYNCOR CONTEXT REPORT\n=====================\n'
             printf 'Purpose: orientation index for agents working with these repositories.\n'
@@ -773,18 +777,19 @@ refresh_reports() {
                 "$TOTAL" "$PLAN_NEW" "$PLAN_HERE" "$PLAN_PRIV"
             printf 'Cloned: %s\nUpdated: %s\nUp to date: %s\nSkipped: %s\nFailed: %s\n' \
                 "$C_CLONED" "$C_UPDATED" "$C_UPTODATE" "$C_SKIPPED" "$C_FAILED"
-        } > "$report_tmp"
-        chmod 600 "$report_tmp"
-        mv -f -- "$report_tmp" "$report_file"
+        } > "$REPORT_TMP"
+        chmod 600 "$REPORT_TMP"
+        mv -f -- "$REPORT_TMP" "$report_file"
+        REPORT_TMP=""
         info "Refreshed context report: ${report_file}"
     done
 }
 
 refresh_base_report() {
-    local run_state="$1" report_file report_tmp i detail_line
+    local run_state="$1" report_file i detail_line
     mkdir -p "$PROJECTS_DIR"
     report_file="${PROJECTS_DIR}/syncor.base-report.txt"
-    report_tmp="$(mktemp "${PROJECTS_DIR}/.syncor-base-report.XXXXXX")"
+    BASE_REPORT_TMP="$(mktemp "${PROJECTS_DIR}/.syncor-base-report.XXXXXX")"
     {
         printf 'SYNCOR BASE REPORT\n==================\n'
         printf 'Generated: %s\nRun state: %s\n' "$(date -Is)" "$run_state"
@@ -828,9 +833,10 @@ refresh_base_report() {
         else
             for detail_line in "${FAILURE_DETAILS[@]}"; do printf -- '- %s\n' "$detail_line"; done
         fi
-    } > "$report_tmp"
-    chmod 600 "$report_tmp"
-    mv -f -- "$report_tmp" "$report_file"
+    } > "$BASE_REPORT_TMP"
+    chmod 600 "$BASE_REPORT_TMP"
+    mv -f -- "$BASE_REPORT_TMP" "$report_file"
+    BASE_REPORT_TMP=""
     info "Refreshed base report: ${report_file}"
 }
 trap on_interrupt INT TERM
