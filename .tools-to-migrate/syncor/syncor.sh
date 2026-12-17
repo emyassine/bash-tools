@@ -12,7 +12,7 @@ set -euo pipefail
 #
 # Usage examples:
 #   ./syncor.sh                      # normal run
-#   ./syncor.sh --dry-run            # only show the plan, touch nothing
+#   ./syncor.sh --dry-run            # show the plan and refresh reports; repos stay untouched
 #   ./syncor.sh --only my-org        # only one entity
 #   GT="ghp_xxx" ./syncor.sh         # inject the token for this run only
 #   GITHUB_TOKEN="ghp_xxx" ./syncor.sh
@@ -21,6 +21,7 @@ set -euo pipefail
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 CONF_FILE="${PWD}/syncor.json"
+ORIGINAL_ARGS=("$@")
 
 # Remember what was injected from the environment BEFORE the config is read,
 # so that the environment always wins over the config file.
@@ -37,13 +38,14 @@ usage() {
 Usage: ${SCRIPT_NAME} [options]
 
 Options:
-  -n, --dry-run        Show the plan (what will be cloned / updated) and stop
+  -n, --dry-run        Show plan and refresh reports; leave repositories untouched
   -o, --only NAME      Only process the entity NAME (ex: my-org)
   -d, --projects-dir DIR  Where repos go (default: current directory)
       --no-color       Disable colors
   -h, --help           Show this help
 
 Config file : ${CONF_FILE}
+Reports     : <entity destination>/syncor.report.txt (refreshed every run)
 Projects dir: --projects-dir > env PROJECTS_DIR > config > current directory
 Token order : env GITHUB_TOKEN, then env GT, then the config file
 Example     : GT="ghp_xxx" ${SCRIPT_NAME} --dry-run
@@ -196,11 +198,12 @@ if [[ ${#E_NAME[@]} -eq 0 ]]; then
         info "Hi! First run, so I created a fresh config for you:
 ${CONF_FILE}
 Keep this file private if you add a GitHub token (permissions are set to 600).
-It has no entities yet. Add objects to the entities array, then run me again."
+It has no entities yet. Add objects to the entities array, then run me again.
+Reports will be written inside each configured entity destination."
         exit 0
     fi
     warn "No entities configured in ${CONF_FILE}.
-Add objects to the entities array before syncing. No sync was started."
+Add objects to the entities array before syncing. No sync or entity reports were produced."
     exit 0
 fi
 
@@ -247,11 +250,12 @@ on_interrupt() {
         warn "Removed the half-downloaded clone: ${CURRENT_PARTIAL}"
         warn "Just run me again, I will redo that one from scratch."
     fi
+    if declare -F refresh_reports >/dev/null; then
+        refresh_reports "interrupted"
+    fi
     print_summary
     exit 130
 }
-trap on_interrupt INT TERM
-
 # ----------------------------------------------------------------------------
 # GitHub API
 # ----------------------------------------------------------------------------
@@ -472,6 +476,113 @@ sync_repo() {
     fi
 }
 
+# Refresh a report for every entity destination, including on dry runs.
+report_repo() {
+    local label="$1" path="$2" visibility="$3" github_url="${4:-}"
+    local origin_url branch head changes short_status last_commit entry
+    printf '\n- %s\n  Local path: %s\n  Visibility: %s\n' "$label" "$path" "$visibility"
+    if [[ -n "$github_url" ]]; then
+        printf '  GitHub clone URL: %s\n' "$github_url"
+    fi
+    if [[ ! -e "$path" ]]; then
+        printf '  Local state: not cloned\n'
+        return
+    fi
+    if ! git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        printf '  Local state: path exists but is not a Git working tree\n'
+        return
+    fi
+    branch="$(git -C "$path" symbolic-ref --short HEAD 2>/dev/null || printf 'detached HEAD')"
+    head="$(git -C "$path" rev-parse --short HEAD 2>/dev/null || printf unknown)"
+    short_status="$(git -C "$path" status --short --untracked-files=normal 2>/dev/null || true)"
+    changes="$(printf '%s\n' "$short_status" | awk 'NF { count++ } END { print count+0 }')"
+    last_commit="$(git -C "$path" log -1 --format='%cI — %s' 2>/dev/null || printf unavailable)"
+    origin_url="$(git -C "$path" remote get-url origin 2>/dev/null || printf 'not configured')"
+    origin_url="$(printf '%s' "$origin_url" | sed -E 's#(://)[^/@]+@#\1[redacted]@#')"
+    printf '  Local state: Git working tree; %s local change(s)\n' "$changes"
+    printf '  Branch: %s\n  HEAD: %s\n  Git directory: %s\n  Origin: %s\n  Latest commit: %s\n' \
+        "$branch" "$head" "$(git -C "$path" rev-parse --absolute-git-dir 2>/dev/null || printf unknown)" "$origin_url" "$last_commit"
+    printf '  Git status (short):\n'
+    if [[ -n "$short_status" ]]; then
+        while IFS= read -r entry; do printf '    %s\n' "$entry"; done <<< "$short_status"
+    else
+        printf '    (clean)\n'
+    fi
+    printf '  File inventory (tracked and unignored untracked):\n'
+    while IFS= read -r -d '' entry; do printf '    %s\n' "$entry"; done \
+        < <(git -C "$path" ls-files --cached --others --exclude-standard -z)
+    printf '  Top-level entries:\n'
+    while IFS= read -r entry; do printf '    %s\n' "$entry"; done \
+        < <(find "$path" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+}
+
+refresh_reports() {
+    local run_state="$1" i entity kind dest_dir report_file report_tmp
+    local repo_name repo_url repo_private repo_owner repo_path tool tool_path repo_count
+    local -A seen_repos=()
+    for i in "${!E_NAME[@]}"; do
+        entity="${E_NAME[$i]}"
+        kind="${E_KIND[$i]}"
+        dest_dir="${PROJECTS_DIR}/${E_DIR[$i]}"
+        mkdir -p "$dest_dir"
+        report_file="${dest_dir}/syncor.report.txt"
+        report_tmp="$(mktemp "${dest_dir}/.syncor-report.XXXXXX")"
+        {
+            printf 'SYNCOR CONTEXT REPORT\n=====================\n'
+            printf 'Purpose: orientation index for agents working with these repositories.\n'
+            printf 'Generated file: refreshed by Syncor; repository files and Git metadata remain authoritative.\n\n'
+            printf 'Generated: %s\nRun state: %s\n' "$(date -Is)" "$run_state"
+            printf 'Syncor script: %s\nScript permissions: %s\nInvocation: %s' \
+                "$SCRIPT_PATH" "$(stat -c '%A' "$SCRIPT_PATH" 2>/dev/null || printf unknown)" "$0"
+            printf ' %q' "${ORIGINAL_ARGS[@]}"
+            printf '\nWorking directory: %s\nShell: %s (%s)\n' "$PWD" "$(command -v bash)" "$BASH_VERSION"
+            for tool in git curl jq base64 date mktemp find sed sort awk wc tr stat; do
+                tool_path="$(command -v "$tool" 2>/dev/null || printf 'not found in PATH')"
+                printf 'Tool %-8s: %s\n' "$tool" "$tool_path"
+            done
+            printf 'PATH: %s\n\n' "$PATH"
+            printf 'CONFIGURATION\n-------------\nConfig file: %s\nConfig state: %s\n' "$CONF_FILE" "$CONF_STATE"
+            printf 'Token configured: %s (source: %s; value omitted)\n' "$([[ -n "$TOKEN" ]] && printf yes || printf no)" "$TOKEN_SRC"
+            printf 'Repositories root: %s\nEntity destination: %s\n' "$PROJECTS_DIR" "$dest_dir"
+            printf 'Only-entity filter: %s\nDry-run: %s\n\n' "${ONLY_ENTITY:-none}" "$DRY_RUN"
+            printf 'Sync policy: never overwrite local data; update clean repositories by fast-forward only.\n\n'
+            printf 'ENTITY\n------\nName: %s\nKind: %s\n' "$entity" "$kind"
+            if [[ "${E_OK[$i]}" == 1 ]]; then
+                printf 'GitHub listing: succeeded\n'
+            else
+                printf 'GitHub listing: failed or skipped; local repositories are still reported\n'
+            fi
+            printf '\nREPOSITORIES\n------------\n'
+            repo_count=0
+            seen_repos=()
+            while IFS=$'\t' read -r repo_name repo_url repo_private repo_owner; do
+                [[ -n "$repo_name" ]] || continue
+                repo_count=$((repo_count + 1))
+                seen_repos["$repo_name"]=1
+                repo_path="${dest_dir}/${repo_name}"
+                report_repo "${repo_owner:-$entity}/${repo_name}" "$repo_path" "$([[ "$repo_private" == true ]] && printf private || printf public)" "$repo_url"
+            done <<< "${E_LIST[$i]}"
+            printf '\nGitHub repositories listed for this entity: %s\n' "$repo_count"
+            while IFS= read -r -d '' repo_path; do
+                repo_name="$(basename "$repo_path")"
+                [[ -n "${seen_repos[$repo_name]+x}" ]] && continue
+                git -C "$repo_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
+                seen_repos["$repo_name"]=1
+                report_repo "Local repository: ${repo_name}" "$repo_path" 'not in current GitHub listing'
+            done < <(find "$dest_dir" -mindepth 1 -maxdepth 1 -type d -print0)
+            printf '\nSYNCOR RUN SUMMARY (all entities)\n---------------------------------\n'
+            printf 'GitHub repositories found: %s\nPlanned clones: %s\nPlanned checks/updates: %s\nPrivate repositories listed: %s\n' \
+                "$TOTAL" "$PLAN_NEW" "$PLAN_HERE" "$PLAN_PRIV"
+            printf 'Cloned: %s\nUpdated: %s\nUp to date: %s\nSkipped: %s\nFailed: %s\n' \
+                "$C_CLONED" "$C_UPDATED" "$C_UPTODATE" "$C_SKIPPED" "$C_FAILED"
+        } > "$report_tmp"
+        chmod 600 "$report_tmp"
+        mv -f -- "$report_tmp" "$report_file"
+        info "Refreshed context report: ${report_file}"
+    done
+}
+trap on_interrupt INT TERM
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -484,7 +595,7 @@ info "Projects dir : ${PROJECTS_DIR}"
 info "Token        : $(mask_token "$TOKEN") from ${TOKEN_SRC}"
 info "Entities     : ${#E_NAME[@]} to process"
 if [[ "$DRY_RUN" == 1 ]]; then
-    info "Mode         : DRY RUN (I only look, I do not touch anything)"
+    info "Mode         : DRY RUN (repositories stay untouched; context reports are refreshed)"
 fi
 
 if [[ -z "$TOKEN" ]]; then
@@ -579,12 +690,14 @@ say "  To check / update     : ${PLAN_HERE}"
 say "  Rules                 : never overwrite, never force, only fast-forward clean repos"
 
 if [[ "$DRY_RUN" == 1 ]]; then
+    refresh_reports "dry run; repository contents unchanged"
     printf '\n'
-    ok "Dry run finished. Nothing was changed. Remove --dry-run to do it for real."
+    ok "Dry run finished. Repository contents are unchanged; reports were refreshed."
     exit 0
 fi
 
 if [[ "$TOTAL" -eq 0 ]]; then
+    refresh_reports "completed; no repositories found in GitHub listing"
     warn "Nothing to do."
     print_summary
     exit 0
@@ -607,6 +720,7 @@ for i in "${!E_NAME[@]}"; do
     done <<< "${E_LIST[$i]}"
 done
 
+refresh_reports "completed"
 print_summary
 
 printf '\n'
