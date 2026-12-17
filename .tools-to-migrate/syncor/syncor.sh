@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Do not let inherited GitHub-token/config-parameter variables reach child processes.
+unset GITHUB_TOKEN GH_TOKEN GH_ENTERPRISE_TOKEN GT TOKEN GIT_CONFIG_COUNT \
+    GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_CONFIG_PARAMETERS \
+    CONFIG_TOKEN basic_auth AUTH_GIT_CONFIG AUTH_CURL_CONFIG TEMP_TOKEN_FILE TEMP_CONFIG_WRITE
 
 # ----------------------------------------------------------------------------
 # syncor.sh
@@ -7,15 +11,14 @@ set -euo pipefail
 # Fetch the repos belonging to your entities (your user + your orgs) and put
 # them in their own folders WITHOUT ever crushing local data.
 #
-# Config  : ./syncor.json (in the current working directory)
-# Token   : env GITHUB_TOKEN > env GT > GITHUB_TOKEN in the config file
+# Config  : optional ./syncor.json (in the current working directory)
+# Token   : hidden JSON key `syncor_access_6d3f` or a silent interactive prompt
 #
 # Usage examples:
 #   ./syncor.sh                      # normal run
 #   ./syncor.sh --dry-run            # show the plan and refresh reports; repos stay untouched
 #   ./syncor.sh --only my-org        # only one entity
-#   GT="ghp_xxx" ./syncor.sh         # inject the token for this run only
-#   GITHUB_TOKEN="ghp_xxx" ./syncor.sh
+#   ./syncor.sh --interactive        # configure this run without a config file
 # ----------------------------------------------------------------------------
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
@@ -23,11 +26,23 @@ SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 CONF_FILE="${PWD}/syncor.json"
 ORIGINAL_ARGS=("$@")
 
-# Remember what was injected from the environment BEFORE the config is read,
-# so that the environment always wins over the config file.
-ENV_TOKEN="${GITHUB_TOKEN:-${GT:-}}"
+# Remember the projects-root override before reading the config.
 ENV_PROJECTS_DIR="${PROJECTS_DIR:-}"
 CLI_PROJECTS_DIR=""
+INTERACTIVE=0
+AUTO_CONFIRM=0
+TEMP_TOKEN_FILE=""
+TEMP_CONFIG_WRITE=""
+AUTH_GIT_CONFIG=""
+AUTH_CURL_CONFIG=""
+
+cleanup_syncor_files() {
+    local temp_path
+    for temp_path in "$TEMP_TOKEN_FILE" "$TEMP_CONFIG_WRITE" "$AUTH_GIT_CONFIG" "$AUTH_CURL_CONFIG"; do
+        [[ -z "$temp_path" ]] || rm -f -- "$temp_path"
+    done
+}
+trap cleanup_syncor_files EXIT
 
 DRY_RUN=0
 ONLY_ENTITY=""
@@ -41,14 +56,17 @@ Options:
   -n, --dry-run        Show plan and refresh reports; leave repositories untouched
   -o, --only NAME      Only process the entity NAME (ex: my-org)
   -d, --projects-dir DIR  Where repos go (default: current directory)
+  -i, --interactive   Ignore syncor.json and configure this run interactively
+  -y, --yes           Accept syncor.json and start without confirmation prompts
       --no-color       Disable colors
   -h, --help           Show this help
 
-Config file : ${CONF_FILE}
+Config file : optional ${CONF_FILE}; existing settings are shown before confirmation
 Reports     : <entity destination>/syncor.report.txt (refreshed every run)
 Projects dir: --projects-dir > env PROJECTS_DIR > config > current directory
-Token order : env GITHUB_TOKEN, then env GT, then the config file
-Example     : GT="ghp_xxx" ${SCRIPT_NAME} --dry-run
+Token       : syncor.json key `syncor_access_6d3f` or a hidden prompt
+No config   : interactive setup; settings are not saved unless you choose to save
+Example     : ${SCRIPT_NAME} --interactive --dry-run
 EOF
 }
 
@@ -62,6 +80,8 @@ while [[ $# -gt 0 ]]; do
         -d|--projects-dir)
             [[ $# -ge 2 ]] || { printf '[ERROR] %s\n' '--projects-dir needs a value' >&2; exit 2; }
             CLI_PROJECTS_DIR="$2"; shift 2 ;;
+        -i|--interactive) INTERACTIVE=1; shift ;;
+        -y|--yes)         AUTO_CONFIRM=1; shift ;;
         --no-color)   FORCE_NO_COLOR=1; shift ;;
         *) printf '[ERROR] Unknown option %q (try --help)\n' "$1" >&2; exit 2 ;;
     esac
@@ -127,28 +147,149 @@ need_cmd base64
 need_cmd jq
 
 # ----------------------------------------------------------------------------
-# JSON config: generate it when missing, then read it with jq
+# Config can be loaded from syncor.json or created temporarily in interactive mode.
 # ----------------------------------------------------------------------------
-generate_config() {
-    jq -n '{projects_dir:"", github_token:"", entities:[]}' > "$CONF_FILE"
-    chmod 600 "$CONF_FILE"
+ask_yes_no() {
+    local prompt="$1" answer=""
+    [[ -t 0 ]] || return 2
+    read -r -p "${prompt} [y/N] " answer
+    case "${answer,,}" in y|yes) return 0 ;; *) return 1 ;; esac
 }
 
-CONF_STATE="found"
-if [[ ! -f "$CONF_FILE" ]]; then
-    generate_config
-    CONF_STATE="just created"
+save_interactive_config() {
+    local entities_json='[]' line entity_name entity_kind entity_folder
+    for line in "${ENTITY_LINES[@]}"; do
+        IFS=$'\t' read -r entity_name entity_kind entity_folder <<< "$line"
+        entities_json="$(jq -cn --argjson current "$entities_json" \
+            --arg name "$entity_name" --arg kind "$entity_kind" --arg folder "$entity_folder" \
+            '$current + [{name:$name, kind:$kind, folder:$folder}]')"
+    done
+    TEMP_TOKEN_FILE="$(mktemp)"
+    chmod 600 "$TEMP_TOKEN_FILE"
+    printf '%s' "$TOKEN" > "$TEMP_TOKEN_FILE"
+    TEMP_CONFIG_WRITE="$(mktemp "${CONF_FILE}.XXXXXX")"
+    jq -n --arg projects_dir "$CONFIG_PROJECTS_DIR" --argjson entities "$entities_json" \
+        --rawfile token "$TEMP_TOKEN_FILE" \
+        '{projects_dir:$projects_dir, syncor_access_6d3f:$token, entities:$entities}' > "$TEMP_CONFIG_WRITE"
+    chmod 600 "$TEMP_CONFIG_WRITE"
+    mv -f -- "$TEMP_CONFIG_WRITE" "$CONF_FILE"
+    TEMP_CONFIG_WRITE=""
+    rm -f -- "$TEMP_TOKEN_FILE"
+    TEMP_TOKEN_FILE=""
+}
+
+save_config_token() {
+    TEMP_TOKEN_FILE="$(mktemp)"
+    chmod 600 "$TEMP_TOKEN_FILE"
+    printf '%s' "$TOKEN" > "$TEMP_TOKEN_FILE"
+    TEMP_CONFIG_WRITE="$(mktemp "${CONF_FILE}.XXXXXX")"
+    jq --rawfile token "$TEMP_TOKEN_FILE" '.syncor_access_6d3f = $token' \
+        "$CONF_FILE" > "$TEMP_CONFIG_WRITE"
+    chmod 600 "$TEMP_CONFIG_WRITE"
+    mv -f -- "$TEMP_CONFIG_WRITE" "$CONF_FILE"
+    TEMP_CONFIG_WRITE=""
+    rm -f -- "$TEMP_TOKEN_FILE"
+    TEMP_TOKEN_FILE=""
+}
+
+CONF_STATE="interactive; not saved"
+USE_CONFIG=0
+CONFIG_PROJECTS_DIR=""
+CONFIG_TOKEN=""
+TOKEN=""
+export -n CONFIG_TOKEN TOKEN
+TOKEN_SRC="none"
+ENTITY_LINES=()
+
+if [[ -f "$CONF_FILE" && "$INTERACTIVE" == 0 ]]; then
+    if [[ ! -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
+        die "Found ${CONF_FILE}. Run in a terminal to review and confirm it, or pass --yes explicitly."
+    fi
+    USE_CONFIG=1
+    if ! jq -e 'type == "object" and ((.entities // []) | type == "array")' "$CONF_FILE" >/dev/null; then
+        die "Invalid JSON config in ${CONF_FILE} (expected an object with an entities array)"
+    fi
+    CONFIG_PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
+    CONFIG_TOKEN="$(jq -r '.syncor_access_6d3f // empty' "$CONF_FILE")"
+    export -n CONFIG_TOKEN
+    if [[ -n "$CONFIG_TOKEN" ]]; then
+        config_perms="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || printf unknown)"
+        if [[ "$config_perms" != 600 && "$config_perms" != 400 ]]; then
+            chmod 600 "$CONF_FILE"
+            warn "Config contains a token and had mode ${config_perms}; changed it to 600."
+        fi
+    fi
+    mapfile -t ENTITY_LINES < <(jq -r '.entities[]? | [.name // "", .kind // "", .folder // ""] | @tsv' "$CONF_FILE")
+    CONF_STATE="syncor.json; awaiting confirmation"
+elif [[ "$INTERACTIVE" == 0 && ! -t 0 ]]; then
+    die "No ${CONF_FILE} found. Run with --interactive in a terminal or create the config first."
 fi
 
-# Read and validate JSON config. Environment values still override config.
-if ! jq -e 'type == "object" and ((.entities // []) | type == "array")' "$CONF_FILE" >/dev/null; then
-    die "Invalid JSON config in ${CONF_FILE} (expected an object with an entities array)"
+if [[ "$USE_CONFIG" == 1 && ${#ENTITY_LINES[@]} -eq 0 && -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
+    if ask_yes_no "No entities are set in ${CONF_FILE}. Configure this run interactively instead?"; then
+        USE_CONFIG=0
+        CONFIG_PROJECTS_DIR=""
+        CONFIG_TOKEN=""
+        ENTITY_LINES=()
+        CONF_STATE="interactive; syncor.json ignored"
+    fi
 fi
-CONFIG_PROJECTS_DIR="$(jq -r '.projects_dir // empty' "$CONF_FILE")"
-CONFIG_TOKEN="$(jq -r '.github_token // empty' "$CONF_FILE")"
-mapfile -t ENTITY_LINES < <(jq -r '.entities[]? | [.name // "", .kind // "", .folder // ""] | @tsv' "$CONF_FILE")
 
-# Environment wins over the config file
+if [[ "$USE_CONFIG" == 0 ]]; then
+    [[ -t 0 ]] || die "Interactive setup needs a terminal."
+    info "No config selected. I will use your answers for this run only unless you choose to save them."
+    if [[ -n "$CLI_PROJECTS_DIR" || -n "$ENV_PROJECTS_DIR" ]]; then
+        CONFIG_PROJECTS_DIR=""
+    else
+        read -r -p "Projects root (leave empty to use current directory ${PWD}): " CONFIG_PROJECTS_DIR
+    fi
+    CONFIG_TOKEN=""
+    while :; do
+        read -r -p "Entity name (GitHub user or organization; empty to finish): " entity_name
+        [[ -n "$entity_name" ]] || break
+        while :; do
+            read -r -p "Kind for ${entity_name} [user/org] (default user): " entity_kind
+            [[ -n "$entity_kind" ]] || entity_kind="user"
+            [[ "$entity_kind" == user || "$entity_kind" == org ]] && break
+            warn "Kind must be 'user' or 'org'."
+        done
+        read -r -p "Destination folder for ${entity_name} (default ${entity_name}): " entity_folder
+        [[ -n "$entity_folder" ]] || entity_folder="$entity_name"
+        ENTITY_LINES+=("${entity_name}"$'\t'"${entity_kind}"$'\t'"${entity_folder}")
+    done
+    if [[ ${#ENTITY_LINES[@]} -eq 0 ]]; then
+        warn "No entities entered. No sync or reports were produced."
+        exit 0
+    fi
+    read -r -s -p "GitHub token for private repositories (leave empty for public only): " TOKEN
+    printf '\n'
+    if [[ -n "$TOKEN" ]]; then TOKEN_SRC="interactive prompt"; fi
+
+    if ask_yes_no "Save these settings to ${CONF_FILE}?"; then
+        if [[ ! -e "$CONF_FILE" ]] || ask_yes_no "Replace existing ${CONF_FILE}?"; then
+            save_interactive_config
+            CONF_STATE="interactive; saved to syncor.json"
+        fi
+    fi
+fi
+
+if [[ "$USE_CONFIG" == 1 ]]; then
+    TOKEN="$CONFIG_TOKEN"
+    if [[ -n "$TOKEN" ]]; then TOKEN_SRC="syncor.json"; fi
+fi
+if [[ "$USE_CONFIG" == 1 && -z "$TOKEN" && -t 0 && "$AUTO_CONFIRM" == 0 ]]; then
+    if ask_yes_no "Add a token for this run only?"; then
+        read -r -s -p "GitHub token: " TOKEN
+        printf '\n'
+        if [[ -n "$TOKEN" ]]; then TOKEN_SRC="interactive prompt"; fi
+        if [[ -n "$TOKEN" ]] && ask_yes_no "Save this token in ${CONF_FILE} for later?"; then
+            save_config_token
+            TOKEN_SRC="syncor.json"
+        fi
+    fi
+fi
+
+# Environment and CLI overrides take precedence over the selected config.
 PROJECTS_DIR="$CONFIG_PROJECTS_DIR"
 if [[ -n "$ENV_PROJECTS_DIR" ]]; then
     PROJECTS_DIR="$ENV_PROJECTS_DIR"
@@ -158,20 +299,6 @@ if [[ -n "$CLI_PROJECTS_DIR" ]]; then
 fi
 [[ -n "$PROJECTS_DIR" ]] || PROJECTS_DIR="$PWD"
 
-TOKEN=""
-TOKEN_SRC="none"
-if [[ -n "$ENV_TOKEN" ]]; then
-    TOKEN="$ENV_TOKEN"; TOKEN_SRC="environment (GITHUB_TOKEN or GT)"
-elif [[ -n "$CONFIG_TOKEN" ]]; then
-    TOKEN="$CONFIG_TOKEN"; TOKEN_SRC="config file"
-fi
-
-mask_token() {
-    local t="$1"
-    if [[ -z "$t" ]]; then printf '(none)'; return; fi
-    printf '%s...(%d chars)' "${t:0:4}" "${#t}"
-}
-
 # ----------------------------------------------------------------------------
 # Parse entities
 # ----------------------------------------------------------------------------
@@ -180,9 +307,9 @@ E_NAME=(); E_KIND=(); E_DIR=(); E_LIST=(); E_OK=()
 for line in "${ENTITY_LINES[@]}"; do
     IFS=$'\t' read -r e_name e_kind e_dir <<< "$line"
     [[ -n "${e_name:-}" && -n "${e_kind:-}" && -n "${e_dir:-}" ]] \
-        || die "Bad entity entry in ${CONF_FILE} (expected name, kind, and folder)"
+        || die "Bad entity entry in ${CONF_STATE} (expected name, kind, and folder)"
     [[ "$e_kind" == "org" || "$e_kind" == "user" ]] \
-        || die "Bad kind '${e_kind}' for '${e_name}' in ${CONF_FILE} (use org or user)"
+        || die "Bad kind '${e_kind}' for '${e_name}' in ${CONF_STATE} (use org or user)"
     if [[ -n "$ONLY_ENTITY" && "$e_name" != "$ONLY_ENTITY" ]]; then
         continue
     fi
@@ -192,31 +319,60 @@ done
 
 if [[ ${#E_NAME[@]} -eq 0 ]]; then
     if [[ -n "$ONLY_ENTITY" ]]; then
-        die "Entity '${ONLY_ENTITY}' not found in ${CONF_FILE}"
+        die "Entity '${ONLY_ENTITY}' not found in selected setup (${CONF_STATE})"
     fi
-    if [[ "$CONF_STATE" == "just created" ]]; then
-        info "Hi! First run, so I created a fresh config for you:
-${CONF_FILE}
-Keep this file private if you add a GitHub token (permissions are set to 600).
-It has no entities yet. Add objects to the entities array, then run me again.
-Reports will be written inside each configured entity destination."
+    warn "No entities in the selected setup (${CONF_STATE}). No sync or reports were produced.
+Use --interactive to configure this run without syncor.json."
+    exit 0
+fi
+
+step "Confirm setup"
+say "Configuration : ${CONF_STATE}"
+say "Projects root : ${PROJECTS_DIR}"
+say "Token         : $([[ -n "$TOKEN" ]] && printf configured || printf none) (value is never shown)"
+say "Entities      :"
+for i in "${!E_NAME[@]}"; do
+    say "  - ${E_NAME[$i]} (${E_KIND[$i]}) -> ${PROJECTS_DIR}/${E_DIR[$i]}"
+done
+if [[ "$AUTO_CONFIRM" == 0 ]]; then
+    if ! ask_yes_no "Start Syncor with this setup?"; then
+        info "Cancelled. No repositories were changed."
         exit 0
     fi
-    warn "No entities configured in ${CONF_FILE}.
-Add objects to the entities array before syncing. No sync or entity reports were produced."
-    exit 0
+    if [[ "$USE_CONFIG" == 1 ]]; then
+        CONF_STATE="syncor.json; confirmed"
+    fi
+elif [[ "$USE_CONFIG" == 1 ]]; then
+    CONF_STATE="syncor.json; accepted with --yes"
 fi
 
 # ----------------------------------------------------------------------------
 # Auth + git behaviour
 # ----------------------------------------------------------------------------
-auth_args=()
+git_with_auth() {
+    if [[ -n "$AUTH_GIT_CONFIG" ]]; then
+        GIT_CONFIG_GLOBAL="$AUTH_GIT_CONFIG" git "$@"
+    else
+        git "$@"
+    fi
+}
+
 if [[ -n "$TOKEN" ]]; then
-    auth_args=(-H "Authorization: Bearer ${TOKEN}")
+    local_git_config="${HOME}/.gitconfig"
+    xdg_git_config="${XDG_CONFIG_HOME:-${HOME}/.config}/git/config"
     basic_auth="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w 0)"
-    export GIT_CONFIG_COUNT=1
-    export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-    export GIT_CONFIG_VALUE_0="Authorization: Basic ${basic_auth}"
+    export -n basic_auth
+    AUTH_GIT_CONFIG="$(mktemp)"
+    AUTH_CURL_CONFIG="$(mktemp)"
+    chmod 600 "$AUTH_GIT_CONFIG" "$AUTH_CURL_CONFIG"
+    for user_git_config in "$local_git_config" "$xdg_git_config"; do
+        if [[ -f "$user_git_config" ]]; then
+            git config --file "$AUTH_GIT_CONFIG" --add include.path "$user_git_config"
+        fi
+    done
+    printf '[http "https://github.com/"]\n    extraHeader = Authorization: Basic %s\n' \
+        "$basic_auth" >> "$AUTH_GIT_CONFIG"
+    printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" > "$AUTH_CURL_CONFIG"
 fi
 
 # Never hang on a password prompt, abort stalled transfers (< 1KB/s for 60s)
@@ -265,9 +421,13 @@ API_CODE=""
 # GET an API url, set API_BODY and API_CODE, return 0 only on HTTP 2xx
 api_get() {
     local resp
+    local -a curl_auth_args=()
+    if [[ -n "$AUTH_CURL_CONFIG" ]]; then
+        curl_auth_args=(--config "$AUTH_CURL_CONFIG")
+    fi
     if ! resp="$(curl -sSL --max-time 40 -w $'\n%{http_code}' \
             -H "Accept: application/vnd.github+json" \
-            ${auth_args[@]+"${auth_args[@]}"} "$1" 2>&1)"; then
+            "${curl_auth_args[@]}" "$1" 2>&1)"; then
         API_CODE="000"; API_BODY="$resp"
         return 1
     fi
@@ -402,7 +562,7 @@ sync_repo() {
         rm -rf -- "$tmp"
         CURRENT_PARTIAL="$tmp"
         info "${tag} ${name}: not here yet, cloning (big repos take a while, Ctrl-C is safe)"
-        if git clone "$progress" "$url" "$tmp" </dev/null; then
+        if git_with_auth clone "$progress" "$url" "$tmp" </dev/null; then
             mv -- "$tmp" "$target"
             CURRENT_PARTIAL=""
             ok "${tag} ${name}: cloned into ${target}"
@@ -433,7 +593,7 @@ sync_repo() {
     fi
 
     info "${tag} ${name}: already here, checking for news"
-    if ! git -C "$target" fetch --all --prune --quiet </dev/null; then
+    if ! git_with_auth -C "$target" fetch --all --prune --quiet </dev/null; then
         warn "${tag} ${name}: fetch failed, moving on"
         C_FAILED=$((C_FAILED + 1))
         return 0
@@ -592,7 +752,7 @@ step "Setup"
 info "Script       : ${SCRIPT_PATH}"
 info "Config file  : ${CONF_FILE} (${CONF_STATE})"
 info "Projects dir : ${PROJECTS_DIR}"
-info "Token        : $(mask_token "$TOKEN") from ${TOKEN_SRC}"
+info "Token        : $([[ -n "$TOKEN" ]] && printf configured || printf none) from ${TOKEN_SRC} (value hidden)"
 info "Entities     : ${#E_NAME[@]} to process"
 if [[ "$DRY_RUN" == 1 ]]; then
     info "Mode         : DRY RUN (repositories stay untouched; context reports are refreshed)"
@@ -600,12 +760,7 @@ fi
 
 if [[ -z "$TOKEN" ]]; then
     warn "No token found: private repos will be invisible and GitHub limits you to 60 requests/hour."
-    warn "Fix: GT=\"ghp_xxx\" ${SCRIPT_NAME}   or set github_token in ${CONF_FILE}"
-elif [[ "$TOKEN_SRC" == config* ]]; then
-    perms="$(stat -c '%a' "$CONF_FILE" 2>/dev/null || echo "")"
-    if [[ -n "$perms" && "$perms" != "600" && "$perms" != "400" ]]; then
-        warn "Your config holds a token but its permissions are ${perms}. Run: chmod 600 ${CONF_FILE}"
-    fi
+    warn "Use --interactive to enter one privately, or set syncor_access_6d3f in ${CONF_FILE}."
 fi
 
 # Ask GitHub who the token belongs to and what it can see (private repos need it)
@@ -615,7 +770,7 @@ check_token() {
     hdr="$(mktemp)"
     if ! body="$(curl -sS --max-time 20 -D "$hdr" \
             -H "Accept: application/vnd.github+json" \
-            -H "Authorization: Bearer ${TOKEN}" https://api.github.com/user 2>&1)"; then
+            --config "$AUTH_CURL_CONFIG" https://api.github.com/user 2>&1)"; then
         warn "Could not reach GitHub to verify the token (network?)"
         rm -f "$hdr"
         return 0
